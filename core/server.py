@@ -49,7 +49,10 @@ class App:
             return q.player_index(conn)
         if path == "/api/stats":
             wi = q.week_info(conn)
-            return q.stats_table(conn, int(g("season", wi["stats_season"])), scoring, qb)
+            num = lambda k: int(g(k)) if (g(k) or "").isdigit() else None
+            return q.stats_table(conn, int(g("season", wi["stats_season"])), scoring, qb, num("from"), num("to"), g("opp") or None)
+        if path == "/api/defense":
+            return q.defense_games(conn, g("team", ""), g("pos", "WR"), scoring, g("season"))
         if path == "/api/player":
             res = q.player_detail(conn, g("id", ""), scoring, qb)
             if res is None:

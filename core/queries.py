@@ -163,34 +163,45 @@ def summarize(games):
     return out
 
 
+def _summaries(rows):
+    """pid -> summary of the given player-games, with position ranks (by total and by PPG) among them."""
+    by = {}
+    for d in rows:
+        by.setdefault(d["player_id"], []).append(d)
+    out = {}
+    for pid, games in by.items():
+        sm = summarize(games)
+        if sm:
+            sm["pos"] = games[-1]["pos"]
+            sm["last_team"] = sorted(games, key=lambda g: g["week"])[-1]["team"]
+            out[pid] = sm
+    bypos = {}
+    for pid, sm in out.items():
+        bypos.setdefault(sm["pos"], []).append((pid, sm))
+    for items in bypos.values():
+        items.sort(key=lambda x: -x[1]["pts"])
+        for i, (_, sm) in enumerate(items):
+            sm["pos_rank"] = i + 1
+        max_gp = max(sm["gp"] for _, sm in items)
+        qual = [x for x in items if x[1]["gp"] >= max(1, max_gp // 2)]
+        qual.sort(key=lambda x: -x[1]["ppg"])
+        for i, (_, sm) in enumerate(qual):
+            sm["ppg_rank"] = i + 1
+    return out
+
+
 def season_summaries(conn, season, scoring):
-    """pid -> summary with season position ranks (by total and by PPG)."""
+    """pid -> season summary with position ranks."""
+    return memo(conn, ("summ", season, scoring), lambda: _summaries(season_rows(conn, season, scoring)))
+
+
+def window_summaries(conn, season, scoring, w_from, w_to, opp=None):
+    """Like season_summaries, but only for weeks w_from..w_to and (optionally) games against one opponent."""
     def build():
-        rows = season_rows(conn, season, scoring)
-        by = {}
-        for d in rows:
-            by.setdefault(d["player_id"], []).append(d)
-        out = {}
-        for pid, games in by.items():
-            sm = summarize(games)
-            if sm:
-                sm["pos"] = games[-1]["pos"]
-                sm["last_team"] = sorted(games, key=lambda g: g["week"])[-1]["team"]
-                out[pid] = sm
-        bypos = {}
-        for pid, sm in out.items():
-            bypos.setdefault(sm["pos"], []).append((pid, sm))
-        for items in bypos.values():
-            items.sort(key=lambda x: -x[1]["pts"])
-            for i, (_, sm) in enumerate(items):
-                sm["pos_rank"] = i + 1
-            max_gp = max(sm["gp"] for _, sm in items)
-            qual = [x for x in items if x[1]["gp"] >= max(1, max_gp // 2)]
-            qual.sort(key=lambda x: -x[1]["ppg"])
-            for i, (_, sm) in enumerate(qual):
-                sm["ppg_rank"] = i + 1
-        return out
-    return memo(conn, ("summ", season, scoring), build)
+        rows = [d for d in season_rows(conn, season, scoring)
+                if w_from <= d["week"] <= w_to and (not opp or d["opp"] == opp)]
+        return _summaries(rows)
+    return memo(conn, ("wsumm", season, scoring, w_from, w_to, opp), build)
 
 
 # ---------------------------------------------------------------------- projections & matchups
@@ -300,17 +311,35 @@ def _adv_metrics(s):
     return {k: (round(v, 3) if isinstance(v, float) else v) for k, v in m.items()}
 
 
-def adv_summaries(conn, season):
-    """pid -> season advanced metrics (play-by-play + PFR + Next Gen Stats)."""
+def adv_summaries(conn, season, w_from=None, w_to=None, opp=None):
+    """pid -> advanced metrics (play-by-play + PFR, plus Next Gen Stats for full seasons only).
+
+    With a week window or an opponent, only those games count. Next Gen Stats are season totals,
+    so they are left out of filtered views rather than shown for the wrong games.
+    """
+    filtered = w_from is not None or w_to is not None or bool(opp)
+
     def build():
-        sums = ", ".join(f"SUM({c}) AS {c}" for c in advanced.PLAYER_COLS)
-        out = {r["player_id"]: _adv_metrics(dict(r)) for r in conn.execute(
-            f"SELECT player_id, {sums} FROM adv_week WHERE season=? GROUP BY player_id", (season,))}
-        for r in conn.execute("SELECT player_id, data FROM ngs_season WHERE season=?", (season,)):
-            out.setdefault(r["player_id"], {}).update(
-                {k: round(v, 3) for k, v in json.loads(r["data"]).items() if v is not None})
-        return out
-    return memo(conn, ("adv", season), build)
+        cols = advanced.PLAYER_COLS
+        if not filtered:
+            sums = ", ".join(f"SUM({c}) AS {c}" for c in cols)
+            out = {r["player_id"]: _adv_metrics(dict(r)) for r in conn.execute(
+                f"SELECT player_id, {sums} FROM adv_week WHERE season=? GROUP BY player_id", (season,))}
+            for r in conn.execute("SELECT player_id, data FROM ngs_season WHERE season=?", (season,)):
+                out.setdefault(r["player_id"], {}).update(
+                    {k: round(v, 3) for k, v in json.loads(r["data"]).items() if v is not None})
+            return out
+        games = {(w, t) for (w, t), (o, _) in opponents(conn, season).items() if o == opp} if opp else None
+        acc = {}
+        for r in conn.execute(f"SELECT week, player_id, team, {', '.join(cols)} FROM adv_week "
+                              "WHERE season=? AND week BETWEEN ? AND ?", (season, w_from or 1, w_to or 99)):
+            if games is not None and (r["week"], r["team"]) not in games:
+                continue
+            a = acc.setdefault(r["player_id"], dict.fromkeys(cols, 0))
+            for c in cols:
+                a[c] += r[c] or 0
+        return {pid: _adv_metrics(a) for pid, a in acc.items()}
+    return memo(conn, ("adv", season, w_from, w_to, opp), build)
 
 
 def team_tiers(conn, season=None, last=None):
@@ -365,13 +394,17 @@ def status(conn, updater_status):
             "version": db.meta_get(conn, "data_version", 0)}
 
 
-def stats_table(conn, season, scoring, qb):
+def stats_table(conn, season, scoring, qb, w_from=None, w_to=None, opp=None):
+    """The Stats Database: one row per player for a season, or for a window of weeks and/or one opponent."""
     def build():
-        summ = season_summaries(conn, season, scoring)
-        adv = adv_summaries(conn, season)
+        full = season_summaries(conn, season, scoring)
+        max_week = max([max(s["weeks"]) for s in full.values()] or [0])
+        lo, hi = max(1, int(w_from or 1)), min(max_week, int(w_to or max_week)) if max_week else 0
+        filtered = (lo, hi) != (1, max_week) or bool(opp)
+        summ = window_summaries(conn, season, scoring, lo, hi, opp) if filtered else full
+        adv = adv_summaries(conn, season, lo, hi, opp) if filtered else adv_summaries(conn, season)
         pm = player_map(conn)
         dyn, red = values_map(conn, value_fmt("dynasty", qb)), values_map(conn, value_fmt("redraft", qb))
-        max_week = max([max(s["weeks"]) for s in summ.values()] or [0])
         rows = []
         for pid, sm in summ.items():
             p = pm.get(pid, {})
@@ -379,14 +412,41 @@ def stats_table(conn, season, scoring, qb):
             r.update(id=pid, name=p.get("full_name") or pid, team=p.get("team") or sm["last_team"],
                      age=p.get("age"), inj=p.get("injury_status"),
                      dyn=(dyn.get(pid) or {}).get("value"), red=(red.get(pid) or {}).get("value"),
-                     wk=[sm["weeks"].get(w) for w in range(1, max_week + 1)])
+                     wk=[sm["weeks"].get(w) for w in range(lo, hi + 1)])
             r.update(adv.get(pid) or {})
             if r.get("tgt_share") is not None and r.get("air_share") is not None:
                 r["wopr"] = round(1.5 * r["tgt_share"] + 0.7 * r["air_share"], 3)  # weighted opportunity rating
             rows.append(r)
         rows.sort(key=lambda r: -r["pts"])
-        return {"season": season, "scoring": scoring, "max_week": max_week, "rows": rows}
-    return memo(conn, ("table", season, scoring, qb), build)
+        teams = sorted({t for (_, t) in opponents(conn, season)})
+        opp_weeks = sorted(w for (w, t) in opponents(conn, season) if t == opp and lo <= w <= hi) if opp else None
+        return {"season": season, "scoring": scoring, "max_week": max_week, "w_from": lo, "w_to": hi, "opp": opp,
+                "filtered": filtered, "teams": teams, "opp_weeks": opp_weeks, "rows": rows}
+    return memo(conn, ("table", season, scoring, qb, w_from, w_to, opp), build)
+
+
+def defense_games(conn, team, pos, scoring, season=None):
+    """Game by game: every player at `pos` who played against `team`'s defense, and what he scored."""
+    wi = week_info(conn)
+    season = int(season or wi["stats_season"])
+    pm = player_map(conn)
+    weeks = {}
+    for d in season_rows(conn, season, scoring):
+        if d["opp"] != team or d["pos"] != pos or not (d["gp"] or 0) > 0:
+            continue
+        g = weeks.setdefault(d["week"], {"week": d["week"], "offense": d["team"], "total": 0.0, "players": []})
+        g["total"] += d["pts"]
+        g["players"].append({"id": d["player_id"], "name": (pm.get(d["player_id"]) or {}).get("full_name") or d["player_id"],
+                             "pts": d["pts"], "line": _stat_line(d),
+                             "snap": _r(_div(d["off_snp"], d["tm_off_snp"]), 2)})
+    games = sorted(weeks.values(), key=lambda g: g["week"])
+    for g in games:
+        g["total"] = round(g["total"], 1)
+        g["players"].sort(key=lambda x: -x["pts"])
+    dvp = defense_vs_pos(conn, season, scoring)
+    me = (dvp["teams"].get(team) or {}).get(pos) or {}
+    return {"team": team, "pos": pos, "season": season, "games": games, "avg": me.get("avg"), "rank": me.get("rank"),
+            "league_avg": dvp["avg"].get(pos), "n_teams": dvp["n"]}
 
 
 def player_index(conn):
