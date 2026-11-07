@@ -42,6 +42,10 @@ The first start builds the database (about 30 seconds). After that it opens inst
 | Dynasty and redraft trade values (1QB and Superflex) | FantasyCalc | Every 6 hours, with a daily snapshot saved for value history |
 | Trending adds and drops | Sleeper | Hourly |
 | NFL schedule | Sleeper | Every 12 hours |
+| Game venues, roof types, kickoff times and Vegas lines | nflverse games file | Every 6 hours |
+| Weather forecast at kickoff for outdoor games this week | Open-Meteo (free, no key) | Every 2 hours |
+| Past weekly projections (to tune Start/Sit) | Sleeper | Once per week, after it's played |
+| Start/Sit model weights | Tuned by Huddle from all of the above | Automatically, whenever new games arrive |
 | Advanced play-by-play metrics: EPA, success rate, CPOE, air yards, red-zone and end-zone looks, team efficiency | nflverse play-by-play (the nflfastR data RBSDM and NFL Savant are built on) | Every 12 hours for the current season; past seasons once |
 | Pressures, blitzes, bad throws, drops, broken tackles, yards before/after contact | Pro-Football-Reference, via nflverse's weekly mirror | Every 12 hours |
 | Separation, YAC over expected, rush yards over expected, time to throw, aggressiveness | NFL Next Gen Stats, via nflverse | Every 12 hours |
@@ -76,7 +80,9 @@ To keep the database fresh even when the app is closed, schedule the headless up
   - **My Sleeper team** imports your roster from any connected league, scores every player with that league's exact scoring, and builds the best lineup for your league's actual slots (FLEX, Superflex, etc.). It compares that lineup with the one you have set in Sleeper and tells you exactly which swaps to make. Players whose game has already kicked off are locked in place, and you can switch to any other team in the league to scout an opponent.
   - **Compare players** ranks any players you pick head to head.
 
-  Both blend this week's projection, recent form, matchup and injury status into a "Huddle score", with the reasons shown for every player.
+  Every player gets Huddle's expected points, a floor-to-ceiling range, and boom and bust chances. Expected points blend Sleeper's projection, recent scoring and recent usage (targets, carries, red-zone looks, air yards), then adjust for the opponent, the Vegas implied team total, the weather forecast at kickoff, and injury designations (Questionable players keep 85% of their points, Doubtful 20%, Out/IR 0). Choose **Most points**, **Safe floor** (when you're favored) or **Chase ceiling** (when you're a big underdog).
+
+  The weights are tuned automatically on every past week in the database and tested on a season the model wasn't tuned on; the "How Huddle makes these calls" panel shows the results, the weather effects it measured, and the boom/bust calibration.
 - **Waiver Wire**: trending adds and drops; pick one of your leagues to see the best players actually available there, ranked by rest-of-season points over the last starter at each position.
 - **My Leagues** (Sleeper): enter your username to get, for each league, power rankings with a contend/rebuild window, rosters with values and draft picks (trades included), weekly matchups with win odds, and a trade finder that builds offers from your roster that fit the other team's needs.
 - **Portfolio**: your exposure to every player across all your leagues.
@@ -107,6 +113,7 @@ python3 huddle.py update --full      re-download everything once and exit
 
 - **Sleeper**: players, injuries, weekly box scores, fantasy points, projections, trending players, and your leagues.
 - **FantasyCalc**: dynasty and redraft trade values.
+- **Open-Meteo**: free hourly weather forecasts at each outdoor stadium for kickoff.
 - **nflverse** (open NFL data, CC BY 4.0): play-by-play with the nflfastR expected-points model, Pro-Football-Reference advanced stats and NFL Next Gen Stats. RBSDM.com and NFL Savant are built on this same play-by-play, so EPA and success rates line up with those sites. Pro-Football-Reference blocks automated downloads, so Huddle uses nflverse's weekly copy of PFR's advanced stats instead of PFR directly. SumerSports' terms don't allow automated access, so Huddle computes its own team tiers from the same play-by-play instead.
 
 Huddle only reads public data and never posts anything to your leagues.

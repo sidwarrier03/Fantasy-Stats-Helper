@@ -8,7 +8,7 @@ import json
 import statistics
 import time
 
-from . import advanced, db, sleeper
+from . import advanced, db, model, sleeper, weather
 
 PRESET = {"ppr": "pts_ppr", "half": "pts_half", "std": "pts_std"}
 TOP = {"QB": 12, "RB": 24, "WR": 24, "TE": 12, "K": 12, "DEF": 12}
@@ -514,7 +514,168 @@ def _matchup_note(rank, n):
     return "neutral"
 
 
-def start_sit(conn, ids, scoring, week=None):
+STRATEGY_KEY = {"balanced": "score", "safe": "floor", "upside": "ceiling"}
+
+
+def _pct(x):
+    return f"{x * 100:.0f}%"
+
+
+def _weather_line(pos, w, P):
+    """Plain-language weather note, with the measured effect for this position."""
+    if not w.get("source"):
+        if w.get("roof") in ("dome", "closed"):
+            return "Indoors, so weather doesn't matter"
+        if w.get("roof") == "retractable":
+            return "Retractable roof: usually closed in bad weather"
+        return None
+    if not w.get("exposed"):
+        return "Indoors, so weather doesn't matter"
+    bits = []
+    if w.get("temp") is not None:
+        bits.append(f"{w['temp']:.0f}°F")
+    if w.get("wind") is not None:
+        bits.append(f"{w['wind']:.0f} mph wind" + (f" (gusts {w['gust']:.0f})" if w.get("gust") and w["gust"] >= (w["wind"] or 0) + 8 else ""))
+    if w.get("precip_prob") is not None:
+        bits.append(f"{w['precip_prob']:.0f}% chance of rain/snow")
+    elif w.get("rain") or w.get("snow"):
+        bits.append("snow" if w.get("snow") else "rain")
+    lead = ("Forecast at kickoff: " if w["source"] == "forecast" else "Game weather: ") + ", ".join(bits)
+    effects, total = [], 1.0
+    for k, label in model.WEATHER:
+        if weather.flags(w).get(k):
+            m = P["wx"][k]
+            total *= m["mult"]
+            effects.append(f"in {label} {pos}s have scored {_pct(abs(m['raw'] - 1))} "
+                           f"{'below' if m['raw'] < 1 else 'above'} projection ({m['n']} games)")
+    if not effects:
+        return lead + ". Not severe enough to adjust"
+    return f"{lead}. Huddle adjusts {total - 1:+.0%}: " + "; ".join(effects)
+
+
+def start_sit(conn, ids, scoring, week=None, strategy="balanced"):
+    """Rank players for a week with the tuned model (expected points, range, boom/bust, weather, Vegas)."""
+    params = model.get_params(conn)
+    if not params:
+        return _start_sit_legacy(conn, ids, scoring, week)
+    wi = week_info(conn)
+    season = wi["season"]
+    week = int(week or wi["upcoming"] or wi["week"] or 1)
+    data = memo(conn, ("model_data",), lambda: model.load(conn))
+    st = memo(conn, ("model_state", season, week), lambda: model.walk(data, params["xfp"], until=(season, week))[1])
+    schedule = {team: o[0] for (w, team), o in opponents(conn, season).items() if w == week}
+    preds = model.predict_week(conn, season, week, list(ids), data, st, params, schedule)
+    pm = player_map(conn)
+    pr, pr_ppr = proj_rows(conn, season, week, scoring), proj_rows(conn, season, week, "ppr")
+    summ, summ_ppr = season_summaries(conn, wi["stats_season"], scoring), season_summaries(conn, wi["stats_season"], "ppr")
+    dvp = defense_vs_pos(conn, wi["stats_season"], scoring)
+    played = {d["player_id"]: d for d in season_rows(conn, season, scoring) if d["week"] == week}
+    key = STRATEGY_KEY.get(strategy, "score")
+    out = []
+    for pid in ids:
+        p = pm.get(pid)
+        if not p:
+            continue
+        sm = summ.get(pid) or {}
+        proj = (pr.get(pid) or {}).get("pts")
+        mp = preds.get(pid)
+        inj = p.get("injury_status")
+        p_play = model.P_PLAY.get(inj, 1.0)
+        g = played.get(pid)
+        if not mp:  # no game this week (bye) or no data at all
+            out.append({"id": pid, "name": p["full_name"], "pos": p["pos"], "team": p["team"], "inj": inj, "opp": None,
+                        "home": None, "proj": proj, "l3": sm.get("l3"), "ppg": sm.get("ppg"), "score": 0.0, "floor": 0.0,
+                        "ceiling": 0.0, "boom": 0.0, "bust": 1.0, "opp_rank": None, "matchup": None, "weather": None,
+                        "implied": None, "reasons": [f"Bye or no game in week {week}"],
+                        "actual": g["pts"] if g and (g["gp"] or 0) > 0 else None})
+            continue
+        # Convert from PPR (what the model is tuned in) to this scoring, using the player's own ratio.
+        pp, ps = (pr_ppr.get(pid) or {}).get("pts"), proj
+        if pp and ps and pp > 0.5:
+            conv = ps / pp
+        elif (summ_ppr.get(pid) or {}).get("ppg"):
+            conv = (sm.get("ppg") or 0) / summ_ppr[pid]["ppg"] if sm.get("ppg") else 1.0
+        else:
+            conv = 1.0
+        conv = min(1.6, max(0.4, conv))
+        e, cond, P = mp["features"], mp["cond"], params["pos"][p["pos"]]
+        outs = [x * conv for x in mp["outs"]]
+        score = mp["pred"] * conv * p_play
+        floor_ = model.quantile(outs, 0.2, p_play)
+        ceiling = model.quantile(outs, 0.8, p_play)
+        boom = (mp["boom"] or 0) * p_play
+        bust = (mp["bust"] or 0) * p_play + (1 - p_play)
+        opp = cond.get("opp")
+        m = (dvp["teams"].get(opp) or {}).get(p["pos"]) if opp else None
+
+        reasons = []
+        if inj:
+            healthy = mp["pred"] * conv
+            label = f"Injury: {inj}" + (f" ({p['injury_body_part']})" if p.get("injury_body_part") else "")
+            if p_play <= 0:
+                reasons.append(f"{label}. Not expected to play, so 0 points")
+            elif p_play < 1:
+                reasons.append(f"{label}. {healthy - score:.1f} points removed ({healthy:.1f} → {score:.1f}): "
+                               f"{inj} players end up playing about {_pct(p_play)} of the time")
+            else:
+                reasons.append(label)
+        if proj is not None:
+            reasons.append(f"Huddle expects {mp['pred'] * conv:.1f} pts if he plays (Sleeper projects {proj:.1f})")
+        else:
+            reasons.append(f"Huddle expects {mp['pred'] * conv:.1f} pts if he plays (no Sleeper projection)")
+        if e.get("snap3") is not None and e.get("snap_prev") is not None and abs(e["snap3"] - e["snap_prev"]) >= 0.08 and p["pos"] != "QB":
+            reasons.append(f"Snap share {'up' if e['snap3'] > e['snap_prev'] else 'down'}: {_pct(e['snap3'])} last 3 games vs {_pct(e['snap_prev'])} before")
+        if e.get("opp3") and e.get("opp_prev") and e["opp_prev"] >= 2 and abs(e["opp3"] / e["opp_prev"] - 1) >= 0.2 and p["pos"] in ("RB", "WR", "TE"):
+            reasons.append(f"Targets + carries {'up' if e['opp3'] > e['opp_prev'] else 'down'}: {e['opp3']:.1f} per game last 3 vs {e['opp_prev']:.1f} before")
+        if m:
+            reasons.append(f"{opp} allows {m['avg']:.1f} to {p['pos']}s ({_ordinal(m['rank'])} most of {dvp['n']})"
+                           + (f"; {abs(e['opp_ratio'] - 1) * 100:.0f}% {'more' if e['opp_ratio'] > 1 else 'less'} than average over its last {e['opp_n']} games" if e.get("opp_n") else ""))
+        if mp.get("implied"):
+            who = f"{opp} offense" if p["pos"] == "DEF" else p["team"]
+            reasons.append(f"Vegas: {who} expected to score {mp['implied']:.1f} ({mp['implied'] - params['avg_implied']:+.1f} vs average)")
+        wl = _weather_line(p["pos"], cond, P)
+        if wl:
+            reasons.append(wl)
+        if e.get("l3") is not None and e.get("l8") is not None and p["pos"] != "DEF":
+            reasons.append(f"Recent scoring: {sm.get('l3') if sm.get('l3') is not None else e['l3'] * conv:.1f} last 3 games, {e['l8'] * conv:.1f} over his last 8")
+        reasons.append(f"Range {floor_:.1f}–{ceiling:.1f} · {_pct(boom)} chance of a big week · {_pct(bust)} chance of a dud")
+
+        wout = None
+        if cond:
+            wout = {k: cond.get(k) for k in ("roof", "exposed", "source", "temp", "wind", "gust", "precip_prob", "rain", "snow", "stadium")}
+            wout["effect"] = round(mp["m_wx"] - 1, 3)
+        out.append({
+            "id": pid, "name": p["full_name"], "pos": p["pos"], "team": p["team"], "inj": inj, "opp": opp,
+            "home": cond.get("home"), "proj": proj, "l3": sm.get("l3"), "ppg": sm.get("ppg"),
+            "score": round(score, 2), "floor": round(floor_, 2), "ceiling": round(ceiling, 2),
+            "boom": round(boom, 3), "bust": round(bust, 3), "p_play": p_play,
+            "opp_rank": m and m["rank"], "matchup": _matchup_note(m and m["rank"], dvp["n"]),
+            "implied": mp.get("implied"), "weather": wout,
+            "parts": {"base": round(mp["base"] * conv, 2), "matchup": round(mp["m_opp"] - 1, 3),
+                      "vegas": round(mp["m_vegas"] - 1, 3), "weather": round(mp["m_wx"] - 1, 3),
+                      "injury": round(p_play - 1, 3)},
+            "reasons": reasons, "actual": g["pts"] if g and (g["gp"] or 0) > 0 else None,
+        })
+    out.sort(key=lambda x: -x[key])
+    return {"week": week, "season": season, "players": out, "strategy": strategy, "model": True}
+
+
+def model_info(conn):
+    """What the Start/Sit model learned and how it did on games it wasn't tuned on."""
+    p = model.get_params(conn)
+    if not p:
+        return {"ready": False}
+    pos = {}
+    for k, P in p["pos"].items():
+        feats = model.feats_for(k, True)
+        pos[k] = {"n": P["n"], "weights": dict(zip(["intercept"] + feats, [round(x, 3) for x in P["beta_proj"]])),
+                  "matchup_power": P["g_opp"], "vegas_power": P["g_vegas"],
+                  "weather": P["wx"], "thresholds": p["thresholds"].get(k)}
+    return {"ready": True, "metrics": p.get("metrics"), "positions": pos, "fitted_at": p.get("fitted_at"),
+            "seasons": p.get("seasons"), "avg_implied": round(p["avg_implied"], 1), "p_play": model.P_PLAY}
+
+
+def _start_sit_legacy(conn, ids, scoring, week=None):
     wi = week_info(conn)
     week = int(week or wi["upcoming"] or wi["week"] or 1)
     pm = player_map(conn)
@@ -572,7 +733,7 @@ def start_sit(conn, ids, scoring, week=None):
     return {"week": week, "season": wi["season"], "players": out}
 
 
-def team_lineup(conn, league_id, owner=None, username=None, roster_id=None, week=None):
+def team_lineup(conn, league_id, owner=None, username=None, roster_id=None, week=None, strategy="balanced"):
     """Start/sit for a whole Sleeper roster: best lineup for the league's slots vs the lineup set in Sleeper.
 
     Uses the league's own scoring. Players whose game has started are locked where they are.
@@ -605,7 +766,11 @@ def team_lineup(conn, league_id, owner=None, username=None, roster_id=None, week
     week = int(week or wi["upcoming"] or wi["week"] or 1)
     slots = [s for s in (lg.get("roster_positions") or []) if s not in ("BN", "TAXI", "IR")]
     unavailable = set(r.get("taxi") or []) | set(r.get("reserve") or [])
-    players = start_sit(conn, [p for p in (r.get("players") or []) if p not in unavailable], scoring, week)["players"]
+    ss = start_sit(conn, [p for p in (r.get("players") or []) if p not in unavailable], scoring, week, strategy)
+    players = ss["players"]
+    key = STRATEGY_KEY.get(strategy, "score")
+    for p in players:  # rank by the chosen strategy; expected points break ties so nobody useful is left out
+        p["_rank"] = (p.get(key, p["score"]) or 0) + 0.001 * (p["score"] or 0)
     by_id = {p["id"]: p for p in players}
 
     # Lineup currently set in Sleeper (index-aligned with the starting slots).
@@ -627,7 +792,7 @@ def team_lineup(conn, league_id, owner=None, username=None, roster_id=None, week
     locked_start = {i: pid for i, pid in enumerate(current) if pid in by_id and by_id[pid]["locked"]}
     open_idx = [i for i, s in enumerate(slots) if s in SLOT_ELIGIBLE and i not in locked_start]
     pool = [p for p in players if not p["locked"]]
-    picks = best_lineup(pool, [slots[i] for i in open_idx], "score")
+    picks = best_lineup(pool, [slots[i] for i in open_idx], "_rank")
 
     # Place the chosen players into concrete slots. Prefer leaving each one in the slot he already
     # occupies in Sleeper (so two starters swapping RB/FLEX doesn't show up as a change); if that
@@ -644,7 +809,7 @@ def team_lineup(conn, league_id, owner=None, username=None, roster_id=None, week
                     left.remove(cid)
         for i in sorted([i for i in open_idx if i not in out], key=lambda i: SLOT_ORDER.index(slots[i])):
             cands = sorted([pid for pid in left if by_id[pid]["pos"] in SLOT_ELIGIBLE[slots[i]]],
-                           key=lambda pid: -by_id[pid]["score"])
+                           key=lambda pid: -by_id[pid]["_rank"])
             if cands:
                 out[i] = cands[0]
                 left.remove(cands[0])
@@ -681,7 +846,9 @@ def team_lineup(conn, league_id, owner=None, username=None, roster_id=None, week
         "changes": {"start": [i for i in rec_ids - cur_ids], "bench": [i for i in cur_ids - rec_ids if i in by_id],
                     "empty": sum(1 for x in rows if not x["cur"])},
         "totals": {"rec_proj": total(rec_ids, "proj"), "cur_proj": total(cur_ids, "proj"),
-                   "rec_score": total(rec_ids, "score"), "cur_score": total(cur_ids, "score")},
+                   "rec_score": total(rec_ids, "score"), "cur_score": total(cur_ids, "score"),
+                   "rec_floor": total(rec_ids, "floor"), "rec_ceiling": total(rec_ids, "ceiling")},
+        "strategy": strategy, "model": ss.get("model", False),
         "unsupported": sorted({s for s in slots if s not in SLOT_ELIGIBLE}),
     }
 

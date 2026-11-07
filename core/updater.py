@@ -9,7 +9,7 @@ import threading
 import time
 import traceback
 
-from . import advanced, db
+from . import advanced, db, model, weather
 from .net import get_json
 
 SLEEPER = "https://api.sleeper.app"
@@ -94,9 +94,13 @@ class Updater:
                 ("players", lambda: self.sync_players(conn, force)),
                 ("stats", lambda: self.sync_stats(conn, seasons, state, force)),
                 ("projections", lambda: self.sync_projections(conn, season, state, force)),
+                ("past projections", lambda: self.sync_past_projections(conn, seasons, season, state)),
+                ("games", lambda: weather.sync_games(conn, seasons, self._note, force)),
                 ("advanced", lambda: advanced.sync_all(conn, seasons, season, self._note, force)),
+                ("weather", lambda: weather.sync_forecasts(conn, self._note, force)),
                 ("values", lambda: self.sync_values(conn, force)),
                 ("trending", lambda: self.sync_trending(conn, force)),
+                ("model", lambda: model.maybe_fit(conn, self._note)),
             ]
             for name, fn in steps:
                 try:
@@ -214,6 +218,25 @@ class Updater:
             rows = get_json(f"{SLEEPER}/projections/nfl/{season}/{w}?season_type=regular&{POS_QUERY}", timeout=90) or []
             self._store_weekly(conn, "projections", season, w, rows)
             self._done(conn, key)
+
+    def sync_past_projections(self, conn, seasons, season, state):
+        """Projections for weeks already played, downloaded once. Used to tune the Start/Sit model."""
+        cur_week = int(state.get("week") or 1) if state.get("season_type") == "regular" else REG_SEASON_WEEKS + 1
+        for s in seasons:
+            last = REG_SEASON_WEEKS if s < season else cur_week - 1
+            for w in range(1, last + 1):
+                key = f"proj:{s}:{w}:final"
+                if db.meta_get(conn, key):
+                    continue
+                started, _ = self._week_state(conn, s, w)
+                if not started:
+                    continue
+                self._note(f"Past projections {s} week {w}")
+                rows = get_json(f"{SLEEPER}/projections/nfl/{s}/{w}?season_type=regular&{POS_QUERY}", timeout=90) or []
+                if rows:
+                    self._store_weekly(conn, "projections", s, w, rows)
+                    db.meta_set(conn, key, True)
+                    conn.commit()
 
     def _store_weekly(self, conn, table, season, week, rows):
         out = []

@@ -63,12 +63,14 @@ class App:
             return q.team_tiers(conn, g("season"), g("last"))
         if path == "/api/startsit":
             ids = [i for i in (g("ids", "") or "").split(",") if i]
-            return q.start_sit(conn, ids, scoring, g("week"))
+            return q.start_sit(conn, ids, scoring, g("week"), g("strategy", "balanced"))
         if path == "/api/startsit/team":
-            res = q.team_lineup(conn, g("league", ""), g("owner"), g("username"), g("roster"), g("week"))
+            res = q.team_lineup(conn, g("league", ""), g("owner"), g("username"), g("roster"), g("week"), g("strategy", "balanced"))
             if res is None:
                 raise LookupError("Couldn't load that league from Sleeper")
             return res
+        if path == "/api/model":
+            return q.model_info(conn)
         if path == "/api/waivers":
             return q.waivers(conn, scoring, fmt, qb, g("league"))
         if path == "/api/sleeper/leagues":

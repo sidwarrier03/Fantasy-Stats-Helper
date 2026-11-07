@@ -53,6 +53,11 @@ CREATE TABLE IF NOT EXISTS team_adv_week(
   xpass_n INTEGER, xpass_sum REAL, pass_oe_sum REAL,
   PRIMARY KEY(season, week, team, side));
 
+CREATE TABLE IF NOT EXISTS game_weather(
+  game_id TEXT PRIMARY KEY, season INTEGER, week INTEGER, home TEXT, away TEXT, roof TEXT,
+  temp REAL, wind REAL, precip INTEGER, snow INTEGER, text TEXT);
+CREATE INDEX IF NOT EXISTS game_weather_week ON game_weather(season, week);
+
 CREATE TABLE IF NOT EXISTS ngs_season(season INTEGER, player_id TEXT, kind TEXT, data TEXT,
   PRIMARY KEY(season, player_id, kind));
 """
@@ -89,6 +94,27 @@ def _f(v):
         return float(v)
     except ValueError:
         return None
+
+
+PRECIP_RE = re.compile(r"\b(rain\w*|showers?|drizzle|storms?|thunder\w*|sleet|snow\w*|flurr\w*|wintry)\b", re.I)
+SNOW_RE = re.compile(r"\b(snow\w*|flurr\w*|sleet|wintry)\b", re.I)
+NOT_PRECIP_RE = re.compile(r"(chance of|no |0%)\s*(rain|showers|snow|storms)", re.I)
+
+
+def parse_weather(text, temp, wind):
+    """Play-by-play weather text such as 'Light rain Temp: 45° F, Humidity: 90%, Wind: SW 12 mph'."""
+    text = text or ""
+    desc = re.split(r"\s*Temp:", text)[0]
+    t = _f(temp)
+    if t is None:
+        m = re.search(r"Temp:\s*(-?\d+)", text)
+        t = float(m.group(1)) if m else None
+    w = _f(wind)
+    if w is None:
+        m = re.search(r"Wind:\s*[A-Za-z ]*?(\d+)\s*mph", text, re.I)
+        w = float(m.group(1)) if m else (0.0 if re.search(r"Wind:\s*calm", text, re.I) else None)
+    wet = bool(PRECIP_RE.search(desc)) and not NOT_PRECIP_RE.search(desc)
+    return t, w, int(wet), int(wet and bool(SNOW_RE.search(desc)))
 
 
 def _norm(name):
@@ -201,9 +227,15 @@ def sync_season(conn, season, current, note, force=False):
     rd = _csv(data, gz=True)
     h = {k: i for i, k in enumerate(next(rd))}
     col = lambda r, k: r[h[k]]
+    game_wx = {}
     for r in rd:
         if col(r, "season_type") != "REG":
             continue
+        gid = col(r, "game_id")
+        if gid not in game_wx:
+            game_wx[gid] = (gid, season, int(col(r, "week")), TEAM_FIX.get(col(r, "home_team"), col(r, "home_team")),
+                            TEAM_FIX.get(col(r, "away_team"), col(r, "away_team")), col(r, "roof"),
+                            *parse_weather(col(r, "weather"), col(r, "temp"), col(r, "wind")), col(r, "weather"))
         is_pass, is_rush = col(r, "pass") == "1", col(r, "rush") == "1"
         epa = _f(col(r, "epa"))
         if epa is None or not (is_pass or is_rush) or col(r, "two_point_attempt") == "1":
@@ -318,6 +350,8 @@ def sync_season(conn, season, current, note, force=False):
     conn.executemany(
         f"INSERT OR REPLACE INTO adv_week VALUES({','.join('?' * (5 + len(PLAYER_COLS)))})",
         [(season, w, pid, v["gsis_id"], v["team"], *[v[c] for c in PLAYER_COLS]) for (w, pid), v in players.items()])
+    conn.execute("DELETE FROM game_weather WHERE season=?", (season,))
+    conn.executemany("INSERT OR REPLACE INTO game_weather VALUES(?,?,?,?,?,?,?,?,?,?,?)", list(game_wx.values()))
     conn.execute("DELETE FROM team_adv_week WHERE season=?", (season,))
     conn.executemany(
         f"INSERT INTO team_adv_week VALUES({','.join('?' * (4 + len(TEAM_COLS)))})",
@@ -359,6 +393,10 @@ def sync_ngs(conn, seasons, note, force=False):
 def sync_all(conn, seasons, current_season, note, force=False):
     ensure_schema(conn)
     sync_ids(conn, note, force)
+    redo = not db.meta_get(conn, "adv:weather_v1")  # one-time re-import so past seasons get game weather
     for s in seasons:
-        sync_season(conn, s, s == current_season, note, force)
+        sync_season(conn, s, s == current_season, note, force or redo)
+    if redo:
+        db.meta_set(conn, "adv:weather_v1", True)
+        conn.commit()
     sync_ngs(conn, seasons, note, force)
