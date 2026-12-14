@@ -9,7 +9,7 @@ import threading
 import time
 import traceback
 
-from . import advanced, db, model, weather
+from . import advanced, db, live, model, weather
 from .net import get_json
 
 SLEEPER = "https://api.sleeper.app"
@@ -87,6 +87,7 @@ class Updater:
         errors = []
         try:
             state = self.sync_state(conn)
+            playing = live.games_live(conn)  # the live ticker handles box scores; heavy work waits until games end
             season = int(state.get("season") or dt.date.today().year)
             seasons = [season - i for i in range(self.history, -1, -1)]
             steps = [
@@ -96,11 +97,11 @@ class Updater:
                 ("projections", lambda: self.sync_projections(conn, season, state, force)),
                 ("past projections", lambda: self.sync_past_projections(conn, seasons, season, state)),
                 ("games", lambda: weather.sync_games(conn, seasons, self._note, force)),
-                ("advanced", lambda: advanced.sync_all(conn, seasons, season, self._note, force)),
+                ("advanced", lambda: advanced.sync_all(conn, seasons, season, self._note, force, playing=bool(playing))),
                 ("weather", lambda: weather.sync_forecasts(conn, self._note, force)),
                 ("values", lambda: self.sync_values(conn, force)),
                 ("trending", lambda: self.sync_trending(conn, force)),
-                ("model", lambda: model.maybe_fit(conn, self._note)),
+                ("model", lambda: None if playing else model.maybe_fit(conn, self._note)),
             ]
             for name, fn in steps:
                 try:
@@ -185,6 +186,7 @@ class Updater:
 
     def sync_stats(self, conn, seasons, state, force):
         cur_season = int(state.get("season") or 0)
+        live_now = live.games_live(conn)
         for s in seasons:
             for w in range(1, REG_SEASON_WEEKS + 1):
                 started, settled = self._week_state(conn, s, w)
@@ -195,8 +197,9 @@ class Updater:
                 key = f"stats:{s}:{w}"
                 if db.meta_get(conn, key + ":final"):
                     continue
-                every = LIVE_EVERY if games_live(conn) else EVERY["stats_live"]
-                if not settled and not self._due(conn, key, every, force):
+                if live_now == (s, w):
+                    continue  # the live ticker is refreshing this week every minute
+                if not settled and not self._due(conn, key, EVERY["stats_live"], force):
                     continue
                 self._note(f"Stats {s} week {w}")
                 rows = get_json(f"{SLEEPER}/stats/nfl/{s}/{w}?season_type=regular&{POS_QUERY}", timeout=90) or []
@@ -205,6 +208,16 @@ class Updater:
                 if settled:
                     db.meta_set(conn, key + ":final", True)
                     conn.commit()
+
+    def sync_live_week(self, conn, season, week):
+        """Live scoring: this week's box scores only (called about once a minute while games are on)."""
+        rows = get_json(f"{SLEEPER}/stats/nfl/{season}/{week}?season_type=regular&{POS_QUERY}", timeout=45, retries=2) or []
+        if rows:
+            self._store_weekly(conn, "stats", season, week, rows)
+            db.meta_set(conn, f"last:stats:{season}:{week}", time.time())
+            db.meta_set(conn, "last:live", time.time())
+            conn.commit()
+        return len(rows)
 
     def sync_projections(self, conn, season, state, force):
         if state.get("season_type") not in ("regular", "pre"):
@@ -308,21 +321,6 @@ class Updater:
         self._done(conn, "trending")
 
 
-LIVE_EVERY = 600  # seconds between stat refreshes while NFL games are being played
-
-
-def games_live(conn):
-    """True while any game of the current NFL week is in progress (kickoff to about 4 hours after)."""
-    from . import hosted
-    st = db.meta_get(conn, "nfl_state", {}) or {}
-    try:
-        season, week = int(st.get("season")), int(st.get("week"))
-    except (TypeError, ValueError):
-        return False
-    now = time.time()
-    return any(k <= now <= k + 4.5 * HOUR for k in hosted.kickoffs(conn, season, week).values())
-
-
 class Scheduler(threading.Thread):
     """Runs the updater on start-up and then every `interval_hours`."""
 
@@ -342,13 +340,6 @@ class Scheduler(threading.Thread):
             force, self.force_next = self.force_next, False
             self.updater.run(force=force)
             wait = self.interval
-            try:  # refresh much more often while games are on, for live scoring
-                c = db.connect(self.updater.db_path)
-                if games_live(c):
-                    wait = min(wait, LIVE_EVERY)
-                c.close()
-            except Exception:
-                pass
             self.updater.status["next_run"] = time.time() + wait
             self.wake.wait(wait)
             self.wake.clear()

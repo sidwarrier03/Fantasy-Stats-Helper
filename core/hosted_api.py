@@ -5,7 +5,7 @@
 """
 import json
 
-from . import accounts, hosted as H, queries as Q
+from . import accounts, hosted as H, hosted_import, queries as Q, tournament
 
 
 class AuthError(PermissionError):
@@ -56,7 +56,41 @@ def _summary(lg):
             "status": lg["status"], "teams": lg["total_rosters"], "settings": s, "roster_positions": lg["roster_positions"],
             "scoring_settings": lg["scoring_settings"], "reg_weeks": H.reg_weeks(lg), "playoff_weeks": H.playoff_weeks(lg),
             "champion": lg["huddle"].get("champion"), "bracket": lg["huddle"].get("bracket"),
-            "dynasty": s.get("type") == 2, "faab": s.get("waiver_type") == 2}
+            "dynasty": s.get("type") == 2, "faab": s.get("waiver_type") == 2, "waiver_kind": {0: "rolling", 1: "reverse", 2: "faab"}.get(s.get("waiver_type"), "rolling"),
+            "taxi_slots": H.taxi_slots(lg), "median": bool(s.get("league_average_match")), "reseed": not H.fixed_bracket(lg),
+            "imported_from": lg["huddle"].get("imported_from"), "previous_league_id": lg.get("previous_league_id"),
+            "next_league_id": lg["huddle"].get("next_league_id"), "history": lg["huddle"].get("history") or [],
+            "tournament": _tourney_brief(lg)}
+
+
+def _tourney_brief(lg):
+    t = tournament.get(lg)
+    if not t:
+        return None
+    nxt = next((r for r in (t.get("bracket") or {}).get("rounds", []) if any(g["winner"] is None for g in r["games"])), None)
+    return {"name": t["name"], "status": t.get("status"), "champion_name": t.get("champion_name"), "start_week": t["start_week"],
+            "prize": tournament.prize_label(lg, t), "stage": nxt and nxt.get("label"), "stage_week": nxt and nxt.get("week")}
+
+
+def _future_picks(lg, rid, names):
+    """Dynasty: the draft picks a team owns over the next seasons (own, acquired, bonus), and the ones it traded away."""
+    if lg["settings"].get("type") != 2:
+        return []
+    rounds = int(lg["settings"].get("rookie_rounds") or 4)
+    first = int(lg["season"]) + (0 if lg["status"] == "pre_draft" else 1)
+    traded = {(str(t["season"]), int(t["round"]), int(t["roster_id"])): int(t["owner_id"]) for t in lg["huddle"].get("traded_picks") or []}
+    out = []
+    for season in (str(first), str(first + 1), str(first + 2)):
+        for rnd in range(1, rounds + 1):
+            for orig in names:
+                owner = traded.get((season, rnd, orig), orig)
+                if owner == rid or orig == rid:
+                    out.append({"season": int(season), "round": rnd, "from": None if orig == rid else names[orig],
+                                "traded_to": names.get(owner) if owner != rid else None})
+        for b in lg["huddle"].get("bonus_picks") or []:
+            if str(b["season"]) == season and int(b["roster_id"]) == rid:
+                out.append({"season": int(season), "round": int(b["round"]), "bonus": b.get("label"), "reason": b.get("reason")})
+    return out
 
 
 # ---------------------------------------------------------------------- views
@@ -138,6 +172,13 @@ def _player_rows(conn, lg, pids, week, scoring, model=False):
     return out
 
 
+def _taxi_ok(conn, lg, pid):
+    if lg["settings"].get("type") != 2 or not H.taxi_slots(lg):
+        return False
+    yrs = H.years_in_league(conn, lg, pid)
+    return yrs is not None and yrs < int(lg["settings"].get("taxi_years") or 1)
+
+
 def team_view(conn, lg, user, rid, week=None):
     r = H.get_roster(conn, lg["league_id"], rid)
     if not r:
@@ -150,12 +191,19 @@ def team_view(conn, lg, user, rid, week=None):
                         model=(week == cur and lg["status"] == "in_season"))
     slots = H.starter_slots(lg)
     res = set(r.get("reserve") or [])
-    bench = [p for p in r["players"] if p not in starters and p not in res]
+    taxi = set(r.get("taxi") or [])
+    bench = [p for p in r["players"] if p not in starters and p not in res and p not in taxi]
+    names = {x["roster_id"]: H.team_name(x) for x in H.get_rosters(conn, lg["league_id"])}
     return {"league": _summary(lg), "week": week, "current_week": cur, "roster_id": r["roster_id"], "team_name": H.team_name(r),
-            "can_edit": H.can_manage(conn, lg, user, r) and week == cur and lg["status"] == "in_season",
+            "can_edit": H.can_manage(conn, lg, user, r) and week == cur and lg["status"] in ("in_season", "pre_draft"),
             "yours": H.owns(r, user), "cpu": r.get("cpu", False), "autopick": r.get("autopick", False),
             "slots": [{"slot": s, "player": rows.get(p) if p != "0" else None} for s, p in zip(slots, starters)],
-            "bench": [rows[p] for p in bench if p in rows], "reserve": [rows[p] for p in r.get("reserve") or [] if p in rows],
+            "bench": [dict(rows[p], taxi_ok=_taxi_ok(conn, lg, p)) for p in bench if p in rows],
+            "reserve": [rows[p] for p in r.get("reserve") or [] if p in rows],
+            "taxi": [rows[p] for p in r.get("taxi") or [] if p in rows], "taxi_slots": H.taxi_slots(lg),
+            "over_limit": max(0, len(H.active_players(r)) - H.max_active(lg)), "unclaimed": bool(r.get("unclaimed")),
+            "sleeper_owner": (r.get("metadata") or {}).get("sleeper_owner"),
+            "future_picks": _future_picks(lg, r["roster_id"], names),
             "ir_slots": H.reserve_slots(lg), "max_active": H.max_active(lg), "eligible": {k: sorted(v) for k, v in H.SLOT_ELIGIBLE.items()},
             "record": {k: r["settings"][k] for k in ("wins", "losses", "ties")},
             "points": round(sum((rows.get(p) or {}).get("pts") or 0 for p in starters if p != "0"), 2),
@@ -221,7 +269,7 @@ def players_view(conn, lg, user, pos=None, q=None, avail="available", limit=300)
         mi = _names(conn, me["players"])
         mine = {"roster_id": me["roster_id"], "full": not H._room(lg, me),
                 "players": [{"id": p, "name": (mi.get(p) or {}).get("full_name") or p, "pos": (mi.get(p) or {}).get("pos")}
-                            for p in me["players"] if p not in (me.get("reserve") or [])],
+                            for p in H.active_players(me)],
                 "budget_left": lg["settings"]["waiver_budget"] - me["settings"].get("waiver_budget_used", 0)}
     return {"league": _summary(lg), "week": week, "rows": rows, "me": mine, "faab": lg["settings"]["waiver_type"] == 2}
 
@@ -234,13 +282,24 @@ def draft_view(conn, lg, user):
     names = {r["roster_id"]: H.team_name(r) for r in rosters}
     me = H.roster_of(conn, lg, user)
     clock = H.on_the_clock(conn, lg, d)
-    ranked = H.draft_rankings(conn, lg)
+    ranked = H.draft_rankings(conn, lg, d)
+    taken |= set(H.owners(conn, lg["league_id"]))
     avail = [x for x in ranked if x["id"] not in taken][:400]
     order = [{"slot": int(k), "roster_id": v, "team_name": names[v]} for k, v in sorted(d["slot_to_roster_id"].items(), key=lambda kv: int(kv[0]))] \
         if d["slot_to_roster_id"] else [{"slot": None, "roster_id": r["roster_id"], "team_name": names[r["roster_id"]]} for r in rosters]
     mine = [p for p in picks if me and p["roster_id"] == me["roster_id"]]
+    seq = H.pick_order(d) if d["slot_to_roster_id"] else (H.build_order(lg, dict(d, slot_to_roster_id={
+        str(i + 1): r["roster_id"] for i, r in enumerate(rosters)})) if d["status"] == "pre_draft" and d.get("pool") == "rookies" else [])
+    extra = [x for x in seq if x.get("bonus")]
     return {"league": _summary(lg), "draft": d, "clock": clock, "order": order, "teams": d["settings"]["teams"],
             "rounds": d["settings"]["rounds"], "picks": [dict(p, team_name=names[p["roster_id"]]) for p in picks],
+            "sequence": [dict(x, team_name=names.get(x["roster_id"]), from_team=names.get(x.get("original_roster_id"))
+                              if x.get("original_roster_id") != x["roster_id"] else None) for x in seq],
+            "extra_picks": [dict(x, team_name=names.get(x["roster_id"])) for x in extra],
+            "bonus_upcoming": [dict(b, team_name=names.get(int(b["roster_id"]))) for b in lg["huddle"].get("bonus_picks") or []
+                               if str(b["season"]) == str(d.get("season") or lg["season"])],
+            "my_total": sum(1 for x in seq if me and x["roster_id"] == me["roster_id"]) if seq else d["settings"]["rounds"],
+            "pool": d.get("pool") or "all", "type": d["type"], "order_set": bool(d.get("order_set")),
             "available": avail, "me": me and {"roster_id": me["roster_id"], "autopick": me.get("autopick", False)},
             "my_picks": mine, "commissioner": H.is_commish(lg, user),
             "can_pick": bool(clock and ((me and clock["roster_id"] == me["roster_id"]) or H.is_commish(lg, user))),
@@ -306,7 +365,8 @@ def route(conn, method, path, g, body, user):
             leagues.append({"id": lg["league_id"], "name": lg["name"], "season": int(lg["season"]), "mode": lg["huddle"]["mode"],
                             "status": lg["status"], "roster_id": r and r["roster_id"], "team_name": r and H.team_name(r),
                             "sf": "SUPER_FLEX" in lg["roster_positions"] or lg["roster_positions"].count("QB") > 1,
-                            "type": "dynasty" if lg["settings"].get("type") == 2 else "redraft", "hosted": True})
+                            "type": "dynasty" if lg["settings"].get("type") == 2 else "redraft", "hosted": True,
+                            "imported": bool(lg["huddle"].get("imported_from"))})
         return {"user": accounts.public(user), "accounts": accounts.any_users(conn), "leagues": leagues}
     if path.startswith("/api/v1/"):
         return sleeper_api(conn, path, user)
@@ -322,7 +382,11 @@ def route(conn, method, path, g, body, user):
         if path == "/api/hl/create":
             return {"league": _summary(H.create_league(conn, user, body))}
         if path == "/api/hl/join":
-            return {"league": _summary(H.join_league(conn, user, body.get("code"), body.get("team_name")))}
+            return {"league": _summary(H.join_league(conn, user, body.get("code"), body.get("team_name"), body.get("roster_id")))}
+        if path == "/api/hl/import/preview":
+            return hosted_import.preview(conn, body.get("league_id"), body.get("sleeper_username"))
+        if path == "/api/hl/import":
+            return {"league": _summary(hosted_import.import_league(conn, user, body))}
         lg = _league_for(conn, user, lid)
         rid = body.get("roster")
         acts = {
@@ -333,6 +397,8 @@ def route(conn, method, path, g, body, user):
             "/api/hl/cancel": lambda: H.cancel_transaction(conn, lg, user, body.get("txn")),
             "/api/hl/drop": lambda: H.drop_player(conn, lg, user, rid, body.get("player")),
             "/api/hl/reserve": lambda: H.set_reserve(conn, lg, user, rid, body.get("player"), bool(body.get("on"))),
+            "/api/hl/taxi": lambda: H.set_taxi(conn, lg, user, rid, body.get("player"), bool(body.get("on"))),
+            "/api/hl/tournament": lambda: tournament.setup(conn, lg, user, body),
             "/api/hl/trade": lambda: H.propose_trade(conn, lg, user, rid, body.get("to_roster"), body.get("give") or [], body.get("get") or []),
             "/api/hl/trade/respond": lambda: H.respond_trade(conn, lg, user, body.get("txn"), body.get("action")),
             "/api/hl/draft/start": lambda: H.start_draft(conn, lg, user, body.get("randomize", True)),
@@ -343,12 +409,16 @@ def route(conn, method, path, g, body, user):
             "/api/hl/waivers/process": lambda: H.process_waivers(conn, lg, user),
             "/api/hl/delete": lambda: H.delete_league(conn, lg, user),
         }
+        if path == "/api/hl/renew":
+            return {"league": _summary(H.renew_league(conn, lg, user, body))}
         if path not in acts:
             raise FileNotFoundError(path)
         res = acts[path]()
         return {"ok": True, "result": res if isinstance(res, dict) and "transaction_id" in res else None}
     if path == "/api/hl/player":
         return {"leagues": player_status(conn, user, g("player") or "")}
+    if path == "/api/hl/invite":
+        return H.invite_info(conn, user, g("code"))
     lg = _league_for(conn, user, lid)
     if path == "/api/hl/league":
         return league_home(conn, lg, user)
@@ -362,6 +432,8 @@ def route(conn, method, path, g, body, user):
         return draft_view(conn, lg, user)
     if path == "/api/hl/trades":
         return trades_view(conn, lg, user)
+    if path == "/api/hl/tournament":
+        return dict(tournament.view(conn, lg, user), league=_summary(lg))
     if path == "/api/hl/activity":
         return {"league": _summary(lg), "transactions": _txns_view(conn, lg, H.transactions(conn, lg["league_id"], limit=200))}
     raise FileNotFoundError(path)
@@ -391,7 +463,7 @@ def sleeper_api(conn, path, user):
         if what == "transactions" and len(parts) == 4:
             return [t for t in H.transactions(conn, lg["league_id"], limit=1000) if t.get("leg") == int(parts[3])]
         if what == "traded_picks":
-            return []
+            return lg["huddle"].get("traded_picks") or []
         if what == "drafts":
             d = H.get_draft(conn, lg)
             return [d] if d else []

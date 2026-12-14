@@ -29,6 +29,7 @@ const GROUPS = [
 
 const view = document.getElementById("view");
 let lastVersion = null;
+let lastLive = null;
 let renderSeq = 0;
 
 function renderNav(active) {
@@ -74,6 +75,7 @@ async function route() {
   document.body.classList.remove("nav-open");
   document.title = `${r.label || ROUTES[r.nav]?.label || "Huddle"} · Huddle`;
   view.innerHTML = L.loading();
+  L.onLive(null);
   try {
     const mod = await r.load();
     if (seq !== renderSeq) return;
@@ -92,6 +94,7 @@ function renderSync(st) {
   document.getElementById("sync-card").innerHTML = `
     <div class="eyebrow">${wk.season || ""} season · Week ${wk.week || "–"}</div>
     <div class="sync-row"><span class="dot ${u.running ? "busy" : err ? "err" : ""}"></span><span title="${L.esc(err || "")}">${L.esc(label)}</span></div>
+    ${st.live?.live ? `<div class="sync-row" title="Box scores refresh about once a minute while games are on. Advanced stats update after the games."><span class="dot live"></span><span><b>Live scoring</b>${st.live.last ? ` · ${L.esc(L.timeAgo(st.live.last))}` : ""}</span></div>` : ""}
     <div class="small muted">${L.int(st.counts?.stat_rows)} player-games · ${L.int(st.counts?.players)} players</div>
     <div class="toolbar" style="gap:6px">
       <button class="btn sm" id="sync-btn" ${u.running ? "disabled" : ""}>${I('<path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6"/>')}Update now</button>
@@ -132,6 +135,9 @@ async function poll() {
       L.toast("New data loaded");
       route();
     }
+    if (lastLive === null) lastLive = st.live_version;
+    else if (st.live_version !== lastLive) { lastLive = st.live_version; L.fireLive(st); }
+    if (st.live?.live) delay = 15000;
     if (st.updater?.running) delay = 2500;
     if (!st.counts?.stat_rows && st.updater?.running && !view.dataset.firstRun) {
       view.dataset.firstRun = "1";

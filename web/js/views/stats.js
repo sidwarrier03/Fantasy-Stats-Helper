@@ -147,6 +147,9 @@ export async function render(root, args = []) {
   const presets = [["season", "Full season", null, null], ["last1", `Week ${lastDone}`, lastDone, lastDone],
     ["last3", "Last 3 weeks", Math.max(1, lastDone - 2), lastDone], ["last5", "Last 5 weeks", Math.max(1, lastDone - 4), lastDone]];
   const activePreset = presets.find(([, , a, b]) => (a ?? 1) === data.w_from && (b ?? data.max_week) === data.w_to)?.[0];
+  const lw = status.live?.live && status.live.week;
+  const liveIn = !!(lw && lw.season === st.season && data.w_from <= lw.week && lw.week <= data.w_to);
+  L.onLive(liveIn ? () => render(root) : null);  // games on: refresh the table each minute, filters kept
   const windowText = `${data.w_from === 1 && data.w_to === data.max_week ? `${data.season} season` : data.w_from === data.w_to ? `Week ${data.w_from}` : `Weeks ${data.w_from}–${data.w_to}`}${data.opp ? ` vs ${data.opp}` : ""}`;
 
   root.innerHTML = `
@@ -218,14 +221,14 @@ export async function render(root, args = []) {
   let table;
   const refresh = () => {
     const rows = filtered();
-    root.querySelector("#count").textContent = `${windowText} · ${rows.length} player${rows.length === 1 ? "" : "s"}`;
+    root.querySelector("#count").innerHTML = `${L.esc(windowText)} · ${rows.length} player${rows.length === 1 ? "" : "s"}${liveIn ? ` <span class="pill live" title="Week ${lw.week} games are on: box-score stats refresh about once a minute. Advanced columns update after the games.">Live</span>` : ""}`;
     table.update(rows);
   };
   table = L.dataTable(root.querySelector("#tbl"), {
     columns: [...BASE, ...view.cols], rows: filtered(), sort: view.sort, page: 75,
     onRow: (r) => { location.hash = `#player/${r.id}`; },
   });
-  root.querySelector("#count").textContent = `${windowText} · ${filtered().length} players`;
+  root.querySelector("#count").innerHTML = `${L.esc(windowText)} · ${filtered().length} players${liveIn ? ` <span class="pill live">Live</span>` : ""}`;
   drawChips();
 
   L.onSeg(root, {

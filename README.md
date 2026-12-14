@@ -38,7 +38,8 @@ The first start builds the database (about 30 seconds). After that it opens inst
 
 | Data | Source | Refreshed |
 |---|---|---|
-| Weekly box scores (2 past seasons + this one) | Sleeper | Every 10 minutes while games are on, hourly otherwise during a game week; a finished week is locked in 4 days after its last game, once stat corrections are done |
+| Live box scores for this week (the stats fantasy points come from: yards, TDs, catches, turnovers, kicks) | Sleeper | Every minute while a game is on. Open pages update in place: the dashboard, the Stats Database, and league matchups, standings and tournament scores |
+| Weekly box scores (2 past seasons + this one) | Sleeper | Hourly during a game week; a finished week is locked in 4 days after its last game, once stat corrections are done |
 | Projections for every remaining week | Sleeper | This week and next: hourly. Later weeks: daily |
 | Players, teams, injuries, depth charts | Sleeper | Every 12 hours |
 | Dynasty and redraft trade values (1QB and Superflex) | FantasyCalc | Every 6 hours, with a daily snapshot saved for value history |
@@ -48,9 +49,11 @@ The first start builds the database (about 30 seconds). After that it opens inst
 | Weather forecast at kickoff for outdoor games this week | Open-Meteo (free, no key) | Every 2 hours |
 | Past weekly projections (to tune Start/Sit) | Sleeper | Once per week, after it's played |
 | Start/Sit model weights | Tuned by Huddle from all of the above | Automatically, whenever new games arrive |
-| Advanced play-by-play metrics: EPA, success rate, CPOE, air yards, red-zone and end-zone looks, team efficiency | nflverse play-by-play (the nflfastR data RBSDM and NFL Savant are built on) | Every 12 hours for the current season; past seasons once |
-| Pressures, blitzes, bad throws, drops, broken tackles, yards before/after contact | Pro-Football-Reference, via nflverse's weekly mirror | Every 12 hours |
-| Separation, YAC over expected, rush yards over expected, time to throw, aggressiveness | NFL Next Gen Stats, via nflverse | Every 12 hours |
+| Advanced play-by-play metrics: EPA, success rate, CPOE, air yards, red-zone and end-zone looks, team efficiency | nflverse play-by-play (the nflfastR data RBSDM and NFL Savant are built on) | After games: checked hourly, downloaded only when nflverse publishes a new file, and never while games are being played. Past seasons once |
+| Pressures, blitzes, bad throws, drops, broken tackles, yards before/after contact | Pro-Football-Reference, via nflverse's weekly mirror | Same as above |
+| Separation, YAC over expected, rush yards over expected, time to throw, aggressiveness | NFL Next Gen Stats, via nflverse | Same as above |
+
+So the basic scoring stats are live, and the advanced stats catch up once the games are over (nflverse usually posts play-by-play the night after a game). The Start/Sit model also waits until no games are on before it re-tunes. The sidebar shows **Live scoring** with a pulsing dot while games are on. Change the live refresh with `--live-every` (in seconds; `0` turns it off).
 
 The **Update now** button in the sidebar runs a check right away.
 
@@ -95,15 +98,22 @@ To keep the database fresh even when the app is closed, schedule the headless up
 Huddle can run a whole fantasy league, modeled on how Sleeper works, with the stats tools built in.
 
 - **Accounts.** Each person makes an account (username and password) on the Huddle Leagues page. The first account is Huddle's admin and has to be created on the computer running Huddle; once accounts exist, only the admin can update data, quit Huddle or use the SQL Console. Nothing else on the site needs an account.
-- **Create a league.** Pick the number of teams (an even number up to 16), scoring (PPR, Half PPR, Standard, or tweak any scoring value), roster (standard, 3 WR, Superflex, no K/DEF, or your own slot counts), playoff teams, and rolling or FAAB waivers. You get an invite code to share. Open seats are filled by computer-managed teams when the draft starts.
+- **Create a league.** Pick the number of teams (4 to 16; with an odd number, one team has a bye each week), scoring (PPR, Half PPR, Standard, or tweak any scoring value), roster (standard, 3 WR, Superflex, no K/DEF, or your own slot counts), playoff teams, a re-seeded or fixed playoff bracket, an optional median game (everyone also plays the league median each week), and rolling, reverse-standings or FAAB waivers. Dynasty leagues get a taxi squad for first-year players and a rookie draft each year. You get an invite code to share. Open seats are filled by computer-managed teams when the draft starts.
+- **Or import it from Sleeper.** Press **Import from Sleeper**, pick one of your linked Sleeper leagues (or paste a league ID) and Huddle shows what it will copy: scoring, roster spots, playoff format, waivers and FAAB, taxi and IR, trade deadline and median game. Then either:
+  - **Mirror it as it is now**: every roster, record, FAAB balance, schedule, past lineup, traded pick and the playoff bracket so far, and keep playing here from the current week (or from the draft, if it hasn't happened yet).
+  - **Settings and teams only**: same settings and team names, for a fresh draft, live or as a replay of a past season.
+
+  Your own team is linked to you. Everyone else's team waits, unclaimed, until they join with the invite code and pick "This is me"; until then Huddle sets those teams' lineups and they can't be traded with. Nothing changes on Sleeper. What doesn't carry over: individual defensive player (IDP) slots, keepers, and two-week playoff rounds (each round is one week here).
 - **Two ways to play.**
-  - **Live**: this NFL season, from the next week that hasn't kicked off. Lineups lock at each game's kickoff, scores update every 10 minutes during games, waivers run Wednesday mornings, and each week is final once its games are done.
+  - **Live**: this NFL season, from the next week that hasn't kicked off. Lineups lock at each game's kickoff, scores update every minute during games, waivers run Wednesday mornings, and each week is final once its games are done.
   - **Replay**: play a past season (2024, 2025, ...) with friends at your own pace. The commissioner presses **Play week N** to score the next week. Projections, rankings and available players only use what was known before that week, so nobody can peek at the results.
-- **Draft.** Snake draft with a live board, best-available list ranked by value over replacement, autopick, and computer teams that draft for need.
-- **Your team.** Set your lineup slot by slot or press **Optimize** to start the best lineup by Huddle's Start/Sit model (expected points, range, boom/bust, weather and injury adjustments). Move injured players to IR and drop players.
+- **Draft.** Snake draft with a live board, best-available list ranked by value over replacement, autopick, and computer teams that draft for need. Traded picks and bonus picks show on the board.
+- **In-season tournament.** The commissioner can add a side competition that runs alongside the regular season (Tournament tab): a straight knockout bracket, or a group stage followed by a short knockout. It uses everyone's normal weekly score, so there's nothing extra to set. Higher score advances, ties go to the better seed, and seeding comes from the standings going in (or is random). The winner earns an extra pick at the end of a round of next season's draft: in a 10-team league that's the **2.11**. The pick shows up in the team's draft picks and on next year's draft board.
+- **Next season.** When the season is over, the commissioner presses **Start the next season** on the league home. Same teams, owners and settings. Dynasty leagues keep their rosters and hold a rookie draft (worst finish picks first, champion last); redraft leagues draft from scratch. Bonus picks and traded future picks carry over, and the league keeps a record of past champions and tournament winners.
+- **Your team.** Set your lineup slot by slot or press **Optimize** to start the best lineup by Huddle's Start/Sit model (expected points, range, boom/bust, weather and injury adjustments). Move injured players to IR, stash rookies on the taxi squad (dynasty), and drop players. Dynasty teams also see the draft picks they own for the next three years.
 - **Players.** Every player in the league with his status (free agent, on waivers, rostered), points per game, last-3 average, rest-of-season projection and matchup. Add free agents, put in waiver claims (with FAAB bids), or jump to a trade for a rostered player. Player pages show which of your Huddle leagues he's in and whether he's available.
 - **Trades.** Build an offer and Huddle shows a fairness verdict before you send it. Computer teams accept or reject on value; people accept or reject from their Trades tab. There's a trade deadline.
-- **Matchups, standings and playoffs.** Weekly head-to-head matchups with projections, standings with points for/against, a playoff bracket (top seeds get byes when there are 6 playoff teams; matchups are reseeded each round) and a league activity log.
+- **Matchups, standings and playoffs.** Weekly head-to-head matchups with projections, standings with points for/against, a playoff bracket (top seeds get byes when the number of playoff teams isn't a power of two; matchups are re-seeded each round, or follow a fixed bracket like Sleeper's default) and a league activity log.
 - **The rest of Huddle works with your league too.** Huddle leagues appear in the scoring menu (every stat on the site re-scored with your league's settings), in Start/Sit's "My team" mode, in the Waiver Wire's available-players view, and in My Leagues' power rankings.
 - **Commissioner tools.** Rename the league or teams, change the trade deadline and scoring, hand a team to the computer, make a new invite code, run waivers, or delete the league.
 - **Sleeper-style API.** Hosted leagues are also served in Sleeper's API format under `/api/v1/` (for example `/api/v1/league/<id>/rosters` and `/api/v1/league/<id>/matchups/<week>`) for anyone who wants to build their own tools on top. You have to be signed in and in the league.
@@ -131,6 +141,7 @@ Each person then creates their own account and enters the invite code.
 python3 huddle.py --port 9000        use a different port
 python3 huddle.py --host 0.0.0.0     let other devices on your network connect (for hosted leagues)
 python3 huddle.py --every 1          auto-update every hour
+python3 huddle.py --live-every 30    refresh live box scores every 30 seconds during games (0 turns it off)
 python3 huddle.py --history 4        keep 4 past seasons of stats
 python3 huddle.py --no-browser       don't open a browser tab
 python3 huddle.py --background       run without a console window (logs to data/huddle.log)

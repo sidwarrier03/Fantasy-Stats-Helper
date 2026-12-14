@@ -11,7 +11,7 @@ export async function render(body, ctx, extra) {
   const elig = d.eligible;
   const starters = d.slots.map((s) => s.player?.id || "0");
   const everyone = [...d.slots.map((s) => s.player).filter(Boolean), ...d.bench];
-  const byId = Object.fromEntries(everyone.concat(d.reserve).map((p) => [p.id, p]));
+  const byId = Object.fromEntries(everyone.concat(d.reserve, d.taxi || []).map((p) => [p.id, p]));
 
   const statCells = (p) => `
     <td>${p ? `${p.bye ? `<span class="pill">Bye</span>` : `${p.opp ? `${p.home === false ? "@" : "vs"} ${L.esc(p.opp)}` : ""}`} ${gameState(p, lg)}` : ""}</td>
@@ -45,7 +45,9 @@ export async function render(body, ctx, extra) {
         ${lg.faab ? `<span class="small muted">FAAB left $${d.budget_left}</span>` : `<span class="small muted">Waiver priority ${d.waiver_position ?? "–"}</span>`}
         ${d.can_edit ? `<button class="btn primary" id="t-opt" title="Start the highest-projected players who aren't locked">Optimize lineup</button>` : ""}
       </div>
-      ${d.cpu ? `<p class="small muted" style="margin:8px 0 0">A computer runs this team: it sets the best lineup each week and answers trade offers.</p>` : ""}
+      ${d.cpu && !d.unclaimed ? `<p class="small muted" style="margin:8px 0 0">A computer runs this team: it sets the best lineup each week and answers trade offers.</p>` : ""}
+      ${d.unclaimed ? `<p class="small muted" style="margin:8px 0 0">Nobody has claimed this team yet${d.sleeper_owner ? ` (on Sleeper it belongs to <b>${L.esc(d.sleeper_owner)}</b>)` : ""}. Huddle sets its best lineup each week until its owner joins with the invite code.</p>` : ""}
+      ${d.over_limit ? `<div class="note" style="margin-top:8px">This team is <b>${d.over_limit} player${d.over_limit === 1 ? "" : "s"} over</b> the ${d.max_active}-player roster limit${d.taxi_slots ? " (rookies can go on the taxi squad)" : ""}. Drop players before you can add anyone.</div>` : ""}
     </section>
     <section class="card"><div class="card-head"><h2>Starters</h2><span class="sub">${d.can_edit ? "Pick a player for any spot; picking someone already starting swaps them." : "View only"}</span></div>
       <div class="table-wrap"><table class="data ss-table"><thead>${head}</thead><tbody>
@@ -57,13 +59,19 @@ export async function render(body, ctx, extra) {
       </tbody></table></div></section>
     ${d.ir_slots ? `<section class="card"><div class="card-head"><h2>Injured reserve</h2><span class="sub">${d.reserve.length} of ${d.ir_slots} spots · IR players don't count against your roster</span></div>
       <div class="list">${d.reserve.map((p) => `<div class="li">${who(p)}<span class="grow"></span>${d.can_edit ? `<button class="btn sm" data-act="${p.id}">Activate</button>` : ""}</div>`).join("") || `<div class="muted small">Empty. Players listed as Out, IR, PUP or suspended can go here.</div>`}</div></section>` : ""}
+    ${d.taxi_slots ? `<section class="card"><div class="card-head"><h2>Taxi squad</h2><span class="sub">${(d.taxi || []).length} of ${d.taxi_slots} spots · first-year players, off the active roster</span></div>
+      <div class="list">${(d.taxi || []).map((p) => `<div class="li">${who(p)}<span class="grow"></span>${d.can_edit ? `<button class="btn sm" data-promote="${p.id}">Promote</button> <button class="btn sm ghost" data-drop="${p.id}" style="color:var(--bad)">Drop</button>` : ""}</div>`).join("") || `<div class="muted small">Empty. Rookies on your bench can be stashed here.</div>`}</div></section>` : ""}
+    ${d.future_picks?.length ? `<section class="card"><div class="card-head"><h2>Draft picks</h2><span class="sub">Rookie draft picks this team owns</span></div>
+      <div class="chips">${d.future_picks.map((x) => x.traded_to ? `<span class="chip" style="opacity:.55;text-decoration:line-through" title="Traded to ${L.esc(x.traded_to)}">${x.season} round ${x.round}</span>`
+        : `<span class="chip ${x.bonus ? "on" : ""}" title="${L.esc(x.reason || (x.from ? `Acquired from ${x.from}` : "Own pick"))}">${x.season} ${x.bonus ? `<b>${L.esc(x.bonus)}</b> bonus` : `round ${x.round}`}${x.from ? ` <span class="muted">(${L.esc(x.from)})</span>` : ""}</span>`).join("")}</div></section>` : ""}
     ${d.pending.length ? `<section class="card"><div class="card-head"><h2>Pending waiver claims</h2><span class="sub">Processed ${lg.mode === "live" ? "Wednesday" : "when the week is played"}</span></div>
       <div class="list">${d.pending.map((t) => `<div class="li"><div class="grow small">Claim ${t.adds.map((x) => `<b>${L.esc(x.name)}</b>`).join(", ")}${t.drops.length ? `, drop ${t.drops.map((x) => L.esc(x.name)).join(", ")}` : ""}${lg.faab ? ` · $${t.bid}` : ""}</div>
         <button class="btn sm ghost" data-cancel="${t.id}">Cancel</button></div>`).join("")}</div></section>` : ""}`;
 
   function actions(p) {
     const ir = d.ir_slots && p.ir_ok && d.reserve.length < d.ir_slots ? `<button class="btn sm ghost" data-ir="${p.id}">Move to IR</button>` : "";
-    return `${ir}<button class="btn sm ghost" data-drop="${p.id}" style="color:var(--bad)">Drop</button>`;
+    const tx = p.taxi_ok && (d.taxi || []).length < d.taxi_slots ? `<button class="btn sm ghost" data-taxi="${p.id}">Move to taxi</button>` : "";
+    return `${ir}${tx}<button class="btn sm ghost" data-drop="${p.id}" style="color:var(--bad)">Drop</button>`;
   }
   const post = async (path, payload, ok) => {
     try { await L.api(path, {}, { id: lid, roster: d.roster_id, ...payload }); if (ok) L.toast(ok); render(body, ctx, [d.roster_id]); }
@@ -90,6 +98,8 @@ export async function render(body, ctx, extra) {
     b.textContent = "Confirm drop?";
   }));
   body.querySelectorAll("[data-ir]").forEach((b) => (b.onclick = () => post("hl/reserve", { player: b.dataset.ir, on: true }, "Moved to IR")));
+  body.querySelectorAll("[data-taxi]").forEach((b) => (b.onclick = () => post("hl/taxi", { player: b.dataset.taxi, on: true }, "Moved to the taxi squad")));
+  body.querySelectorAll("[data-promote]").forEach((b) => (b.onclick = () => post("hl/taxi", { player: b.dataset.promote, on: false }, "Promoted to the active roster")));
   body.querySelectorAll("[data-act]").forEach((b) => (b.onclick = () => post("hl/reserve", { player: b.dataset.act, on: false }, "Activated")));
   body.querySelectorAll("[data-cancel]").forEach((b) => (b.onclick = () => post("hl/cancel", { txn: b.dataset.cancel }, "Claim cancelled")));
 }

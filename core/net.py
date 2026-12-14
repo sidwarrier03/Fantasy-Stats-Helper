@@ -50,3 +50,20 @@ def get_json(url, timeout=60, retries=3):
             last = e
         time.sleep(1.5 * (attempt + 1))
     raise RuntimeError(f"GET {url} failed: {last}")
+
+
+def remote_version(url, timeout=30):
+    """A short fingerprint of a remote file (ETag or Last-Modified, plus size) from a 1-byte download.
+    Lets Huddle check whether nflverse published a new file without downloading it. None if unknown."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Range": "bytes=0-0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+            h = resp.headers
+            size = (h.get("Content-Range") or "").rpartition("/")[2] or h.get("Content-Length") or ""
+            tag = h.get("ETag") or h.get("Last-Modified")
+            return f"{tag}|{size}" if tag else None
+    except urllib.error.HTTPError as e:
+        return "missing" if e.code == 404 else None
+    except Exception:
+        return None

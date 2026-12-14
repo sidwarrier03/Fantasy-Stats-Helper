@@ -2,7 +2,7 @@ import * as L from "../lib.js";
 
 // One Huddle-hosted league: #hl/<id>/<tab>/<extra...>
 const TABS = [["home", "Home"], ["matchup", "Matchup"], ["team", "Team"], ["players", "Players"], ["trades", "Trades"],
-  ["draft", "Draft"], ["activity", "Activity"], ["settings", "Settings"]];
+  ["tournament", "Tournament"], ["draft", "Draft"], ["activity", "Activity"], ["settings", "Settings"]];
 let timer = null;
 
 export function stopPolling() { clearTimeout(timer); timer = null; }
@@ -46,8 +46,18 @@ export async function render(root, args) {
     else if (tab === "trades") await (await import("./hl_trades.js")).render(body, ctx, extra);
     else if (tab === "draft") await (await import("./hl_draft.js")).render(body, ctx, (fn, ms) => { stopPolling(); timer = setTimeout(fn, ms); });
     else if (tab === "activity") await renderActivity(body, ctx);
+    else if (tab === "tournament") await renderTournament(body, ctx);
     else if (tab === "settings") await renderSettings(body, ctx);
   } catch (e) { body.innerHTML = L.errorBox(e); }
+  // Live leagues: scores on Home and Matchup refresh by themselves while games are on.
+  const liveTab = lg.mode === "live" && lg.status === "in_season" && (tab === "home" || tab === "matchup" || tab === "tournament");
+  L.onLive(liveTab ? async () => {
+    if (!body.isConnected) return;
+    if (tab === "matchup") return renderMatchup(body, ctx, extra);
+    if (tab === "tournament") return renderTournament(body, ctx);
+    const fresh = await L.api("hl/league", { id: lid });
+    if (body.isConnected) renderHome(body, { ...ctx, home: fresh });
+  } : null);
 }
 
 // ------------------------------------------------------------------ shared
@@ -95,7 +105,18 @@ function renderHome(body, { lid, home, lg }) {
       <section class="card"><div class="card-head"><h2>Week ${home.shown_week}</h2><span class="sub">${home.points_visible ? (lg.mode === "live" ? "Live scores" : "Final") : "Not played yet"}</span></div>
         <div class="list">${scoreboard || `<div class="muted small">Matchups appear after the draft.</div>`}</div></section>
     </div>
-    ${bracket ? `<section class="card"><div class="card-head"><h2>Playoffs</h2><span class="sub">Top ${lg.settings.playoff_teams}, reseeded each round</span></div><div class="grid g3">${bracket}</div></section>` : ""}
+    ${lg.status === "complete" || lg.next_league_id || lg.previous_league_id || lg.history.length ? `<section class="card"><div class="card-head"><h2>Seasons</h2>
+        ${lg.previous_league_id ? `<a class="sub" href="#hl/${L.esc(lg.previous_league_id)}">← Previous season</a>` : ""}</div>
+      ${lg.status === "complete" ? (lg.next_league_id ? `<p>The ${lg.season + 1} season is set up. <a class="btn sm primary" href="#hl/${L.esc(lg.next_league_id)}">Go to ${lg.season + 1} →</a></p>`
+        : home.commissioner ? `<p class="small muted" style="margin:0 0 8px">Same teams, owners and settings. ${lg.dynasty ? "Rosters carry over and the draft is a rookie draft, worst finish picks first." : "Everyone drafts from scratch."} Bonus picks (like the tournament winner's) go into that draft.</p>
+          <button class="btn primary" id="renew">Start the ${lg.season + 1} season</button>` : `<p class="small muted">The commissioner can start the ${lg.season + 1} season.</p>`) : ""}
+      ${lg.history.length ? `<div class="list" style="margin-top:8px">${lg.history.slice().reverse().map((h) => `<div class="li small"><span class="rank-n">${L.esc(h.season)}</span><div class="grow">Champion: <b>${L.esc(h.champion || "–")}</b>${h.tournament ? ` · Tournament: <b>${L.esc(h.tournament)}</b>` : ""}</div></div>`).join("")}</div>` : ""}
+    </section>` : ""}
+    ${lg.tournament ? `<section class="card"><div class="card-head"><h2>${L.esc(lg.tournament.name)}</h2><a class="sub" href="#hl/${lid}/tournament">Bracket →</a></div>
+      <p style="margin:0">${lg.tournament.status === "complete" ? `🏆 <b>${L.esc(lg.tournament.champion_name)}</b> won it and gets the ${lg.season + 1} <b>${L.esc(lg.tournament.prize)}</b> pick.`
+        : lg.tournament.status === "scheduled" ? `Starts week ${lg.tournament.start_week}. The winner gets the ${lg.season + 1} <b>${L.esc(lg.tournament.prize)}</b>: an extra pick at the end of round ${lg.tournament.prize.split(".")[0]}.`
+        : `${L.esc(lg.tournament.stage || "Group stage")}${lg.tournament.stage_week ? ` in week ${lg.tournament.stage_week}` : ""}. Playing for the ${lg.season + 1} <b>${L.esc(lg.tournament.prize)}</b>.`}</p></section>` : ""}
+    ${bracket ? `<section class="card"><div class="card-head"><h2>Playoffs</h2><span class="sub">Top ${lg.settings.playoff_teams}, ${lg.reseed ? "re-seeded each round" : "fixed bracket"}</span></div><div class="grid g3">${bracket}</div></section>` : ""}
     <div class="grid g2">
       <section class="card"><div class="card-head"><h2>Recent activity</h2><a class="sub" href="#hl/${lid}/activity">All activity →</a></div>
         <div class="list">${home.recent.map(txnLine).join("") || `<div class="muted small">No moves yet.</div>`}</div></section>
@@ -104,14 +125,116 @@ function renderHome(body, { lid, home, lg }) {
           <dt>Invite code</dt><dd><b class="num">${L.esc(home.invite_code)}</b></dd>
           <dt>Regular season</dt><dd>Weeks ${lg.reg_weeks[0]}–${lg.reg_weeks[lg.reg_weeks.length - 1]}</dd>
           <dt>Playoffs</dt><dd>${lg.playoff_weeks.length ? `Weeks ${lg.playoff_weeks[0]}–${lg.playoff_weeks[lg.playoff_weeks.length - 1]}, top ${lg.settings.playoff_teams}` : "None"}</dd>
-          <dt>Trade deadline</dt><dd>Week ${lg.settings.trade_deadline}</dd>
-          <dt>Waivers</dt><dd>${lg.faab ? `FAAB, $${lg.settings.waiver_budget} budget` : "Rolling priority"} · ${lg.mode === "live" ? "run Wednesdays" : "run each time a week is played"}</dd>
+          <dt>Trade deadline</dt><dd>${lg.settings.trade_deadline >= 18 ? "None" : `Week ${lg.settings.trade_deadline}`}</dd>
+          <dt>Waivers</dt><dd>${lg.faab ? `FAAB, $${lg.settings.waiver_budget} budget` : lg.waiver_kind === "reverse" ? "Reverse standings" : "Rolling priority"} · ${lg.mode === "live" ? "run Wednesdays" : "run each time a week is played"}</dd>
+          ${lg.median ? `<dt>Median game</dt><dd>Every team also plays the league median each week</dd>` : ""}
+          ${lg.taxi_slots ? `<dt>Taxi squad</dt><dd>${lg.taxi_slots} spots for first-year players</dd>` : ""}
+          ${lg.imported_from ? `<dt>Imported</dt><dd class="small">From Sleeper league ${L.esc(lg.imported_from.league_id)}${lg.imported_from.settings_only ? " (settings only)" : ""}</dd>` : ""}
           <dt>Roster</dt><dd class="small">${L.esc(lg.roster_positions.join(", ").replace(/SUPER_FLEX/g, "SFLEX"))}</dd>
           <dt>Scoring</dt><dd class="small">${lg.scoring_settings.rec === 1 ? "PPR" : lg.scoring_settings.rec === 0.5 ? "Half PPR" : lg.scoring_settings.rec ? `${lg.scoring_settings.rec} PPR` : "Standard"}, ${lg.scoring_settings.pass_td}-pt pass TD${lg.scoring_settings.bonus_rec_te ? `, TE +${lg.scoring_settings.bonus_rec_te}` : ""}</dd>
         </dl>
         <div class="toolbar" style="margin-top:12px"><a class="btn sm" href="#league/${L.esc(lid)}">Power rankings & trade finder</a></div>
         <p class="small muted" style="margin:10px 0 0">${lg.mode === "live" ? "This league also appears in the scoring menu, Start / Sit and Waiver Wire. " : ""}Sleeper-compatible data for other tools: <code>/api/v1/league/${L.esc(lid)}</code>.</p></section>
     </div>`;
+  body.querySelector("#renew")?.addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    try {
+      const r = await L.api("hl/renew", {}, { id: lid });
+      await L.loadMe();
+      L.toast(`The ${r.league.season} season is ready`);
+      location.hash = `#hl/${r.league.id}`;
+    } catch (err) { L.toast(err.message); e.target.disabled = false; }
+  });
+}
+
+// ------------------------------------------------------------------ in-season tournament
+async function renderTournament(body, ctx) {
+  const { lid, lg } = ctx;
+  const d = await L.api("hl/tournament", { id: lid });
+  const t = d.tournament;
+  const nm = (rid) => L.esc(d.names[rid] || `Team ${rid}`);
+  const season = (d.league?.season || lg.season) + 1;
+  const prizeText = (label) => `an extra pick at the end of round ${label.split(".")[0]} of the ${season} draft (the <b>${L.esc(label)}</b>)`;
+  const setupForm = (cur) => {
+    const plan = cur || d.defaults;
+    const weeks = d.reg_weeks;
+    return `<form id="tf" style="display:grid;gap:12px;margin-top:10px;max-width:720px">
+      <div class="grid g3" style="gap:12px">
+        <label class="field">Name <input type="text" id="t-name" maxlength="60" value="${L.esc(plan.name)}"></label>
+        <label class="field">Format <select id="t-format"><option value="knockout" ${plan.format === "knockout" ? "selected" : ""}>Knockout bracket</option><option value="groups" ${plan.format === "groups" ? "selected" : ""}>Groups, then knockout</option></select></label>
+        <label class="field">First week <select id="t-start">${weeks.filter((w) => w >= d.earliest).map((w) => `<option ${w === (cur?.start_week) ? "selected" : ""}>${w}</option>`).join("")}</select></label>
+      </div>
+      <div class="grid g3" style="gap:12px">
+        <label class="field">Group stage weeks <select id="t-gw">${[1, 2, 3, 4, 5].map((n) => `<option ${n === plan.group_weeks ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+        <label class="field">Seeding <select id="t-seed"><option value="standings" ${plan.seeding === "standings" ? "selected" : ""}>By standings going in</option><option value="random" ${plan.seeding === "random" ? "selected" : ""}>Random</option></select></label>
+        <label class="field">Prize: extra pick at the end of round <select id="t-prize">${[1, 2, 3, 4].map((n) => `<option ${n === plan.prize_round ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+      </div>
+      <p class="small muted" style="margin:0" id="t-len"></p>
+      <p class="small muted" style="margin:0">Runs alongside the regular season with the same lineups: each week the higher score advances (ties go to the better seed). In a group stage you play everyone in your group each week; group winners, plus the best runners-up if needed, make a short knockout. It has to finish before the playoffs.</p>
+      <div class="toolbar"><button class="btn primary" type="submit">${cur ? "Save tournament" : "Set up tournament"}</button>${cur ? `<button type="button" class="btn ghost" id="t-cancel" style="color:var(--bad)">Cancel tournament</button>` : ""}</div>
+      <div id="t-msg"></div></form>`;
+  };
+  if (!t) {
+    body.innerHTML = `<section class="card"><h2>In-season tournament</h2>
+      <p style="max-width:80ch">A side competition during the regular season, like the NBA Cup. Everyone's in; your weekly score is your entry. The winner earns ${prizeText(d.prize_default)}.</p>
+      ${d.commissioner ? setupForm(null) : `<p class="muted">The commissioner hasn't set one up this season.</p>`}</section>
+      ${bonusList(d, nm)}`;
+    wire(body, d, lid, ctx);
+    return;
+  }
+  const groups = t.groups_table?.length ? `<section class="card"><div class="card-head"><h2>Group stage</h2><span class="sub">All-play inside each group: one win for every groupmate you outscore. ${t.groups_table.length === 1 ? "The top two meet in the final" : t.groups_table.length === 4 ? "Group winners make the semifinals" : "Group winners and the best runners-up make the semifinals"}${t.live && t.status === "groups" ? " · <span class=\"pill live\">Live</span>" : ""}</span></div>
+    <div class="grid g${Math.min(4, t.groups_table.length)}">${t.groups_table.map((g, i) => `<div><div class="eyebrow">Group ${"ABCDEFGH"[i]}</div>
+      <table class="data"><thead><tr><th>Team</th><th class="n">W-L</th><th class="n">Pts</th></tr></thead><tbody>${g.map((r, j) => `<tr class="${r.roster_id === d.me ? "mine" : ""}"><td>${j === 0 ? "<b>" : ""}${nm(r.roster_id)}${j === 0 ? "</b>" : ""}</td><td class="n">${r.wins}-${r.losses}${r.ties ? `-${r.ties}` : ""}</td><td class="n">${L.n(r.pf)}</td></tr>`).join("")}</tbody></table></div>`).join("")}</div></section>` : "";
+  const rounds = t.rounds.length ? `<section class="card"><div class="card-head"><h2>Knockout</h2><span class="sub">Higher score that week advances</span></div>
+    <div class="grid g${Math.min(4, t.rounds.length)}">${t.rounds.map((r) => `<div><div class="eyebrow">${L.esc(r.label)} · week ${r.week}${r.games.some((g) => g.live) ? ` <span class="pill live">Live</span>` : ""}</div>
+      ${r.byes.length ? `<div class="small muted">Byes: ${r.byes.map(nm).join(", ")}</div>` : ""}
+      ${r.games.map((g) => `<div class="li small" style="display:grid;grid-template-columns:1fr auto;gap:2px 8px">${g.teams.map((x, j) => `<span class="${g.winner === x ? "up" : ""} ${x === d.me ? "mine" : ""}">${g.winner === x ? "<b>" : ""}${nm(x)}${g.winner === x ? "</b>" : ""}</span><b class="num">${g.points && g.points[j] != null ? L.n(g.points[j]) : ""}</b>`).join("")}</div>`).join("")}</div>`).join("")}</div></section>` : "";
+  body.innerHTML = `
+    <section class="card"><div class="card-head"><h2>${L.esc(t.name)}</h2><span class="sub">${t.format === "groups" ? "Groups, then knockout" : "Knockout"} · weeks ${t.weeks[0].week}–${t.weeks[t.weeks.length - 1].week}</span></div>
+      ${t.status === "complete" ? `<div class="hero" style="padding:14px 18px;margin:0 0 10px"><div><div class="eyebrow">Champion</div><div class="big" style="font-size:1.5rem">🏆 ${L.esc(t.champion_name)}</div>
+        <div class="muted">Earned the ${t.prize_season} <b>${L.esc(t.prize)}</b> pick</div></div></div>` : `<p style="margin:0 0 10px">The winner earns ${prizeText(t.prize)}.</p>`}
+      <div class="chips">${t.weeks.map((w) => `<span class="chip ${w.week === t.current_week && t.status !== "complete" ? "on" : ""}">Week ${w.week}: ${L.esc(w.label)}</span>`).join("")}</div>
+      ${t.status === "scheduled" ? `<p class="small muted" style="margin:10px 0 0">Seeds are set ${t.seeding === "random" ? "at random" : "from the standings"} once week ${t.start_week - 1 || 1} is final.</p>` : ""}
+      ${d.commissioner && t.status === "scheduled" ? `<details style="margin-top:10px"><summary class="small" style="cursor:pointer;color:var(--accent)">Change the tournament</summary>${setupForm(t)}</details>`
+        : d.commissioner && t.status !== "complete" ? `<div class="toolbar" style="margin-top:10px"><button class="btn sm ghost" id="t-cancel" style="color:var(--bad)">Cancel tournament</button></div><div id="t-msg"></div>` : ""}
+    </section>
+    ${groups}${rounds}${bonusList(d, nm)}`;
+  wire(body, d, lid, ctx);
+}
+
+function bonusList(d, nm) {
+  if (!d.bonus_picks.length) return "";
+  return `<section class="card"><div class="card-head"><h2>Bonus picks</h2><span class="sub">Extra draft picks earned in the tournament</span></div>
+    <div class="list">${d.bonus_picks.map((b) => `<div class="li"><span class="pill accent">${L.esc(b.season)} ${L.esc(b.label)}</span><div class="grow">${nm(b.roster_id)}</div><span class="small muted">${L.esc(b.reason || "")}</span></div>`).join("")}</div></section>`;
+}
+
+function wire(body, d, lid, ctx) {
+  const f = body.querySelector("#tf");
+  if (f) {
+    const len = () => {
+      const fmt = f.querySelector("#t-format").value, gw = +f.querySelector("#t-gw").value, start = +f.querySelector("#t-start").value;
+      const n = d.length[fmt] + (fmt === "groups" ? gw : 0), last = start + n - 1, reg = d.reg_weeks[d.reg_weeks.length - 1];
+      f.querySelector("#t-gw").closest("label").style.opacity = fmt === "groups" ? 1 : 0.45;
+      f.querySelector("#t-len").innerHTML = `${n} weeks: week ${start} to week ${last}.${last > reg ? ` <span class="down">Too long: it has to end by week ${reg}, the last regular-season week.</span>` : ""}`;
+    };
+    f.addEventListener("change", len);
+    len();
+  }
+  if (f) f.onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await L.api("hl/tournament", {}, { id: lid, name: f.querySelector("#t-name").value, format: f.querySelector("#t-format").value,
+        start_week: +f.querySelector("#t-start").value, group_weeks: +f.querySelector("#t-gw").value,
+        seeding: f.querySelector("#t-seed").value, prize_round: +f.querySelector("#t-prize").value });
+      L.toast("Tournament saved");
+      ctx.rerender();
+    } catch (err) { body.querySelector("#t-msg").innerHTML = L.errorBox(err); }
+  };
+  body.querySelector("#t-cancel")?.addEventListener("click", async (e) => {
+    if (!e.target.dataset.confirm) { e.target.dataset.confirm = "1"; e.target.textContent = "Confirm: cancel it?"; return; }
+    try { await L.api("hl/tournament", {}, { id: lid, cancel: true }); L.toast("Tournament cancelled"); ctx.rerender(); }
+    catch (err) { (body.querySelector("#t-msg") || body).insertAdjacentHTML("beforeend", L.errorBox(err)); }
+  });
 }
 
 // ------------------------------------------------------------------ matchup
@@ -130,7 +253,7 @@ async function renderMatchup(body, ctx, extra) {
   body.innerHTML = `
     <section class="card"><div class="toolbar" style="margin-bottom:12px">
       <label class="check">Week <select id="m-week">${d.weeks.map((w) => `<option ${w === d.week ? "selected" : ""}>${w}</option>`).join("")}</select></label>
-      ${d.playoff ? `<span class="pill accent">Playoffs</span>` : ""}${d.final ? `<span class="pill">Final</span>` : lg.mode === "live" ? `<span class="pill good">Live</span>` : `<span class="pill">Not played yet</span>`}
+      ${d.playoff ? `<span class="pill accent">Playoffs</span>` : ""}${d.final ? `<span class="pill">Final</span>` : lg.mode === "live" ? `<span class="pill live">Live</span>` : `<span class="pill">Not played yet</span>`}
       <span class="grow"></span><span class="small muted">Grey numbers are projections; bold numbers are points scored.</span></div>
       <div style="display:grid;grid-template-columns:1fr auto 1fr;gap:16px;align-items:end">${side(a)}<span class="muted">vs</span>${b ? side(b) : "<div class='muted'>Bye week</div>"}</div></section>
     <section class="card"><div class="table-wrap"><table class="data ss-table"><thead><tr><th>${L.esc(a.team_name)}</th><th class="n">Pts</th><th class="n" style="text-align:center">Slot</th><th class="n">Pts</th><th>${b ? L.esc(b.team_name) : ""}</th></tr></thead>

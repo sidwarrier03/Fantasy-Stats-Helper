@@ -294,3 +294,14 @@ export function allLeagues({ liveOnly = true } = {}) {
     .map((l) => ({ id: l.id, name: `${l.name} (Huddle)`, type: l.type, sf: l.sf, hosted: true }));
   return [...settings.leagues, ...hosted];
 }
+
+// ------------------------------------------------------------------ live scoring
+// While NFL games are on, box scores refresh about once a minute. A page that shows this week's
+// points registers a handler; it runs on each live update (never while you're typing in the page).
+let liveHandler = null;
+export function onLive(fn) { liveHandler = fn; }
+export function fireLive(st) {
+  const a = document.activeElement;
+  if (!liveHandler || (a && a.closest("#view") && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName))) return;
+  Promise.resolve(liveHandler(st)).catch((e) => console.warn("live refresh failed", e));
+}

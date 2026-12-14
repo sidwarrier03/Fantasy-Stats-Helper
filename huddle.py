@@ -47,6 +47,7 @@ sys.path.insert(0, ROOT)
 try:
     from core import db
     from core.server import App, serve
+    from core.live import LiveTicker
     from core.updater import Scheduler, Updater
 except Exception:
     show_error("Huddle couldn't start because some of its files are missing or out of date.\n\n"
@@ -118,6 +119,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--every", type=float, default=2.0, help="hours between automatic updates (default 2)")
     ap.add_argument("--history", type=int, default=2, help="past seasons of stats to keep (default 2)")
+    ap.add_argument("--live-every", type=int, default=60, help="seconds between live box-score refreshes during games (default 60; 0 turns live scoring off)")
     ap.add_argument("--db", default=db.DEFAULT_DB, help="database file path")
     ap.add_argument("--full", action="store_true", help="ignore refresh timers and re-download")
     ap.add_argument("--no-browser", action="store_true")
@@ -167,6 +169,9 @@ def main():
     app.scheduler = scheduler
     app.httpd = httpd
     scheduler.start()
+    if args.live_every > 0:  # box scores every minute while games are on
+        app.ticker = LiveTicker(updater, args.live_every)
+        app.ticker.start()
     print(f"Huddle is running at {url}  (auto-updates every {args.every:g}h)")
     if args.host == "0.0.0.0":
         print(f"League mates on your network can open http://{_lan_ip()}:{args.port}")

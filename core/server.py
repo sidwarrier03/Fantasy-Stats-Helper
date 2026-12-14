@@ -71,7 +71,8 @@ class App:
                 raise PermissionError("Only the computer running Huddle can do that.")
 
         if path == "/api/status":
-            return q.status(conn, self.updater.status)
+            ticker = getattr(self, "ticker", None)
+            return q.status(conn, self.updater.status, ticker.status if ticker else None)
         if path == "/api/update" and method == "POST":
             self.scheduler.trigger(force=(body or {}).get("force", False))
             return {"ok": True}

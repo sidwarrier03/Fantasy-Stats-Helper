@@ -20,7 +20,7 @@ _cache = {}
 
 # ---------------------------------------------------------------------- utils
 def memo(conn, key, fn):
-    version = db.meta_get(conn, "data_version", 0)
+    version = (db.meta_get(conn, "data_version", 0), db.meta_get(conn, "live_version", 0))
     hit = _cache.get(key)
     if hit and hit[0] == version:
         return hit[1]
@@ -379,7 +379,7 @@ def team_tiers(conn, season=None, last=None):
 
 
 # ---------------------------------------------------------------------- pages
-def status(conn, updater_status):
+def status(conn, updater_status, live_status=None):
     wi = week_info(conn)
     counts = {
         "players": conn.execute("SELECT COUNT(*) FROM players").fetchone()[0],
@@ -391,7 +391,8 @@ def status(conn, updater_status):
             if ":" not in k[5:]}
     return {"week": wi, "counts": counts, "last_sync": db.meta_get(conn, "last_sync"),
             "sources": {k: float(v) for k, v in last.items()}, "updater": updater_status,
-            "version": db.meta_get(conn, "data_version", 0)}
+            "version": db.meta_get(conn, "data_version", 0), "live_version": db.meta_get(conn, "live_version", 0),
+            "live": dict(live_status or {}, enabled=live_status is not None)}
 
 
 def stats_table(conn, season, scoring, qb, w_from=None, w_to=None, opp=None):
@@ -995,6 +996,10 @@ def dashboard(conn, scoring, fmt, qb):
     vals = values_map(conn, vf)
     # Last completed week's top scorers (fall back to last week of the previous season).
     season, week = wi["season"], wi["last_done"]
+    from . import hosted, live
+    playing = live.games_live(conn)
+    if playing and conn.execute("SELECT 1 FROM stats WHERE season=? AND week=? LIMIT 1", playing).fetchone():
+        season, week = playing  # games are on: show this week's scorers so far
     if not week and wi["seasons"]:
         season = wi["seasons"][0] if wi["seasons"][0] != wi["season"] else (wi["seasons"][1:] or [season])[0]
         week = conn.execute("SELECT MAX(week) FROM stats WHERE season=?", (season,)).fetchone()[0] or 0
@@ -1019,10 +1024,19 @@ def dashboard(conn, scoring, fmt, qb):
             inj.append({"id": pid, "name": p["full_name"], "pos": p["pos"], "team": p["team"],
                         "status": p["injury_status"], "part": p["injury_body_part"], "value": vals[pid]["value"]})
     inj.sort(key=lambda x: -(x["value"] or 0))
+    gw = wi["upcoming"] or wi["week"]
     games = [dict(g) for g in conn.execute(
         "SELECT week, home, away, date, status FROM schedule WHERE season=? AND week=? ORDER BY date",
-        (wi["season"], wi["upcoming"] or wi["week"]))]
-    return {"week": wi, "top_week": {"season": season, "week": week, "players": top}, "trending": trend,
+        (wi["season"], gw))]
+    kicks, now = hosted.kickoffs(conn, wi["season"], gw), time.time()
+    for g in games:
+        k = kicks.get(g["home"])
+        g["kickoff"] = k
+        g["state"] = "final" if g["status"] == "complete" else \
+            "live" if k and k <= now <= k + live.GAME_LENGTH else "final" if k and now > k + live.GAME_LENGTH else "upcoming"
+    games.sort(key=lambda g: (g["kickoff"] or 0, g["home"]))
+    return {"week": wi, "top_week": {"season": season, "week": week, "players": top, "live": bool(playing) and (season, week) == playing},
+            "live": bool(playing), "trending": trend,
             "risers": [mv(v) for v in risers], "fallers": [mv(v) for v in fallers], "injuries": inj[:14],
             "games": games, "fmt": vf}
 

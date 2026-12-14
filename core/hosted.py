@@ -47,7 +47,12 @@ ROSTER_PRESETS = {
     "superflex": ["QB", "RB", "RB", "WR", "WR", "WR", "TE", "FLEX", "FLEX", "SUPER_FLEX"] + ["BN"] * 8 + ["IR", "IR"],
     "nokdef": ["QB", "RB", "RB", "WR", "WR", "TE", "FLEX", "FLEX"] + ["BN"] * 6 + ["IR"],
 }
-PLAYOFF_ROUNDS = {2: 1, 4: 2, 6: 3, 8: 3}
+
+
+def playoff_rounds(n):
+    """Rounds needed for an n-team bracket (top seeds get byes when n isn't a power of two)."""
+    n = int(n or 0)
+    return 0 if n < 2 else (n - 1).bit_length()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS hl_leagues(league_id TEXT PRIMARY KEY, data TEXT, created REAL);
@@ -144,6 +149,16 @@ def max_active(lg):
     return sum(1 for s in lg["roster_positions"] if s not in ("IR", "TAXI"))
 
 
+def taxi_slots(lg):
+    return int(lg["settings"].get("taxi_slots") or 0)
+
+
+def active_players(roster):
+    """Players who count against the roster limit and can start (not on IR or the taxi squad)."""
+    held = set(roster.get("reserve") or []) | set(roster.get("taxi") or [])
+    return [p for p in roster["players"] if p not in held]
+
+
 def reserve_slots(lg):
     return lg["roster_positions"].count("IR")
 
@@ -163,6 +178,11 @@ def roster_of(conn, lg, user):
 
 def owns(roster, user):
     return bool(user and roster) and (roster.get("owner_id") == user["user_id"] or user["user_id"] in (roster.get("co_owners") or []))
+
+
+def auto_managed(roster):
+    """Computer teams, and imported teams nobody has claimed yet, get their lineups set for them."""
+    return bool(roster.get("cpu") or roster.get("unclaimed"))
 
 
 def can_manage(conn, lg, user, roster):
@@ -193,7 +213,7 @@ def reg_weeks(lg):
 
 def playoff_weeks(lg):
     s = lg["settings"]
-    n = PLAYOFF_ROUNDS.get(s["playoff_teams"], 0)
+    n = playoff_rounds(s["playoff_teams"])
     return list(range(s["playoff_week_start"], s["playoff_week_start"] + n))
 
 
@@ -207,6 +227,10 @@ def current_week(conn, lg):
         return lg["huddle"]["week"]
     from . import queries
     wi = queries.week_info(conn)
+    if int(lg["season"]) > int(wi["season"] or 0):  # next season's league, before that season starts
+        return lg["settings"]["start_week"]
+    if int(lg["season"]) < int(wi["season"] or 0):
+        return last_week(lg)
     w = wi["upcoming"] or wi["week"] or lg["settings"]["start_week"]
     return max(lg["settings"]["start_week"], min(w, last_week(lg)))
 
@@ -322,7 +346,7 @@ def set_lineup(conn, lg, user, rid, starters):
         old = _fit_starters(lg, roster.get("starters"))
         info = _player_info(conn, [p for p in new + old if p != "0"])
         kicks = kickoffs(conn, int(lg["season"]), week)
-        active = set(roster["players"]) - set(roster.get("reserve") or [])
+        active = set(active_players(roster))
         seen = set()
         for i, (slot, pid) in enumerate(zip(slots, new)):
             o = old[i]
@@ -352,7 +376,7 @@ def best_lineup(conn, lg, roster, week, values=None):
     values = values if values is not None else week_projections(conn, lg, week)
     slots = starter_slots(lg)
     cur = _fit_starters(lg, roster.get("starters"))
-    active = [p for p in roster["players"] if p not in (roster.get("reserve") or [])]
+    active = active_players(roster)
     info = _player_info(conn, active + [p for p in cur if p != "0"])
     kicks = kickoffs(conn, int(lg["season"]), week)
     out = ["0"] * len(slots)
@@ -386,7 +410,7 @@ def optimize(conn, lg, user, rid, values=None):
 
 def _clean_lineup(lg, roster):
     """Remove anyone who is no longer on the active roster from the starting lineup."""
-    active = set(roster["players"]) - set(roster.get("reserve") or [])
+    active = set(active_players(roster))
     roster["starters"] = [p if p in active else "0" for p in _fit_starters(lg, roster.get("starters"))]
 
 
@@ -404,10 +428,12 @@ def _round_robin(ids):
 def _make_schedule(conn, lg):
     rids = [r["roster_id"] for r in get_rosters(conn, lg["league_id"])]
     random.shuffle(rids)
+    if len(rids) % 2:
+        rids.append(None)  # odd number of teams: one team has a bye each week
     rounds = _round_robin(rids)
     conn.execute("DELETE FROM hl_schedule WHERE league_id=?", (lg["league_id"],))
     for i, w in enumerate(reg_weeks(lg)):
-        for mid, (a, b) in enumerate(rounds[i % len(rounds)], start=1):
+        for mid, (a, b) in enumerate([x for x in rounds[i % len(rounds)] if None not in x], start=1):
             conn.executemany("INSERT INTO hl_schedule VALUES(?,?,?,?)", [(lg["league_id"], w, a, mid), (lg["league_id"], w, b, mid)])
 
 
@@ -452,6 +478,10 @@ def standings(conn, lg):
     return rows
 
 
+def _add_wlt(r, outcome):
+    r["settings"][{"W": "wins", "L": "losses", "T": "ties"}[outcome]] += 1
+
+
 def _add_result(r, pf, pa, outcome):
     s = r["settings"]
     tot = round(s["fpts"] + s["fpts_decimal"] / 100 + pf, 2)
@@ -461,20 +491,43 @@ def _add_result(r, pf, pa, outcome):
     s[{"W": "wins", "L": "losses", "T": "ties"}[outcome]] += 1
 
 
-def _seed_playoffs(conn, lg):
+def _bracket_positions(size):
+    """Seed numbers in standard bracket order, e.g. 8 -> [1, 8, 4, 5, 2, 7, 3, 6]."""
+    order = [1]
+    while len(order) < size:
+        m = len(order) * 2 + 1
+        order = [x for seed in order for x in (seed, m - seed)]
+    return order
+
+
+def fixed_bracket(lg):
+    """Sleeper's default keeps the bracket fixed; 'Re-seed' pairs the best seed left with the worst each round."""
+    return lg["settings"].get("playoff_seed_type", 1) == 0
+
+
+def _seed_playoffs(conn, lg, seeds=None):
     n = lg["settings"]["playoff_teams"]
-    seeds = [x["roster_id"] for x in standings(conn, lg)][:n]
-    lg["huddle"]["bracket"] = {"seeds": seeds, "rounds": []}
+    seeds = seeds or [x["roster_id"] for x in standings(conn, lg)][:n]
+    br = lg["huddle"]["bracket"] = {"seeds": seeds, "rounds": [], "fixed": fixed_bracket(lg)}
+    if br["fixed"]:
+        size = 2 ** playoff_rounds(len(seeds))
+        br["path"] = [seeds[i - 1] if i <= len(seeds) else None for i in _bracket_positions(size)]
     _schedule_playoff_round(conn, lg, seeds, first=True)
 
 
 def _schedule_playoff_round(conn, lg, alive, first=False):
-    seeds = lg["huddle"]["bracket"]["seeds"]
-    order = sorted(alive, key=seeds.index)
-    byes = order[:2] if first and len(seeds) == 6 else []
-    playing = [r for r in order if r not in byes]
-    pairs = [(playing[i], playing[-1 - i]) for i in range(len(playing) // 2)]
-    week = playoff_weeks(lg)[len(lg["huddle"]["bracket"]["rounds"])]
+    br = lg["huddle"]["bracket"]
+    seeds = br["seeds"]
+    if br.get("fixed"):
+        path = br["path"]
+        pairs = [(path[i], path[i + 1]) for i in range(0, len(path), 2) if path[i] and path[i + 1]]
+        byes = [path[i] or path[i + 1] for i in range(0, len(path), 2) if not (path[i] and path[i + 1])]
+    else:
+        order = sorted(alive, key=seeds.index)
+        nbye = 2 ** playoff_rounds(len(order)) - len(order)  # top seeds sit out until the field is a power of two
+        byes, playing = order[:nbye], order[nbye:]
+        pairs = [(playing[i], playing[-1 - i]) for i in range(len(playing) // 2)]
+    week = playoff_weeks(lg)[len(br["rounds"])]
     rnd = {"week": week, "byes": byes, "games": [{"matchup_id": i + 1, "teams": list(p), "winner": None} for i, p in enumerate(pairs)]}
     lg["huddle"]["bracket"]["rounds"].append(rnd)
     conn.execute("DELETE FROM hl_schedule WHERE league_id=? AND week=?", (lg["league_id"], week))
@@ -501,6 +554,14 @@ def _finalize_week(conn, lg, week):
             out = "T" if a["points"] == b["points"] else ("W" if a["points"] > b["points"] else "L")
             _add_result(rosters[a["roster_id"]], a["points"], b["points"], out)
             _add_result(rosters[b["roster_id"]], b["points"], a["points"], {"W": "L", "L": "W", "T": "T"}[out])
+        if lg["settings"].get("league_average_match"):  # everyone also plays the league median each week
+            scores = sorted(m["points"] for m in res.values() if m["matchup_id"])
+            if scores:
+                k = len(scores)
+                median = scores[k // 2] if k % 2 else (scores[k // 2 - 1] + scores[k // 2]) / 2
+                for m in res.values():
+                    if m["matchup_id"]:
+                        _add_wlt(rosters[m["roster_id"]], "T" if m["points"] == median else ("W" if m["points"] > median else "L"))
         for r in rosters.values():
             _save_roster(conn, r)
         if week == reg_weeks(lg)[-1] and playoff_weeks(lg):
@@ -516,12 +577,18 @@ def _finalize_week(conn, lg, week):
                 g["points"] = [pa, pb]
                 g["winner"] = a if pa > pb or (pa == pb and seeds.index(a) < seeds.index(b)) else b
             alive = rnd["byes"] + [g["winner"] for g in rnd["games"]]
+            if br.get("fixed"):  # winners move along their side of the bracket
+                won = {x for x in alive}
+                path = br["path"]
+                br["path"] = [next((x for x in (path[i], path[i + 1]) if x in won), None) for i in range(0, len(path), 2)]
             if len(alive) == 1:
                 lg["huddle"]["champion"] = alive[0]
                 lg["status"] = "complete"
             elif week < playoff_weeks(lg)[-1]:
                 _schedule_playoff_round(conn, lg, alive)
     lg["huddle"]["finalized_week"] = week
+    from . import tournament
+    tournament.on_week_final(conn, lg, week, {rid: m["points"] for rid, m in res.items()})
 
 
 def tick(conn, lg):
@@ -542,7 +609,7 @@ def tick(conn, lg):
         week = current_week(conn, lg)
         if lg["huddle"].get("cpu_lineup_week") != week and lg["status"] == "in_season":
             for r in get_rosters(conn, lg["league_id"]):
-                if r.get("cpu"):
+                if auto_managed(r):
                     r["starters"] = best_lineup(conn, lg, r, week)
                     _save_roster(conn, r)
             lg["huddle"]["cpu_lineup_week"] = week
@@ -606,13 +673,13 @@ def _check_drop(conn, lg, roster, drop, week):
 
 
 def _room(lg, roster, add_n=1, drop_n=0):
-    active = len([p for p in roster["players"] if p not in (roster.get("reserve") or [])])
-    return active + add_n - drop_n <= max_active(lg)
+    return len(active_players(roster)) + add_n - drop_n <= max_active(lg)
 
 
 def _do_drop(conn, lg, roster, pid):
     roster["players"] = [p for p in roster["players"] if p != pid]
     roster["reserve"] = [p for p in (roster.get("reserve") or []) if p != pid]
+    roster["taxi"] = [p for p in (roster.get("taxi") or []) if p != pid]
     _clean_lineup(lg, roster)
     conn.execute("INSERT OR REPLACE INTO hl_waivers VALUES(?,?,?)", (lg["league_id"], pid, time.time()))
 
@@ -688,6 +755,50 @@ def set_reserve(conn, lg, user, rid, pid, on):
         return roster
 
 
+def years_in_league(conn, lg, pid):
+    """Seasons of NFL experience the player had in this league's season (replays count back in time)."""
+    from . import db
+    r = conn.execute("SELECT years_exp FROM players WHERE player_id=?", (pid,)).fetchone()
+    if not r or r[0] is None:
+        return None
+    ref = int((db.meta_get(conn, "nfl_state", {}) or {}).get("season") or lg["season"])
+    return r[0] - (ref - int(lg["season"]))
+
+
+def set_taxi(conn, lg, user, rid, pid, on):
+    """Dynasty taxi squad: young players stashed off the active roster (they can't start until promoted)."""
+    with LOCK:
+        roster = get_roster(conn, lg["league_id"], rid)
+        if not can_manage(conn, lg, user, roster):
+            raise GameError("You can only change your own roster.")
+        taxi = roster.setdefault("taxi", [])
+        if on:
+            if not taxi_slots(lg):
+                raise GameError("This league doesn't have a taxi squad.")
+            if len(taxi) >= taxi_slots(lg):
+                raise GameError("Your taxi squad is full.")
+            if pid not in active_players(roster):
+                raise GameError("That player isn't on your bench.")
+            limit = int(lg["settings"].get("taxi_years") or 1)
+            yrs = years_in_league(conn, lg, pid)
+            if yrs is None or yrs >= limit:
+                raise GameError(f"Only players in their first {'season' if limit == 1 else f'{limit} seasons'} can go on the taxi squad.")
+            week = current_week(conn, lg)
+            if pid in _fit_starters(lg, roster.get("starters")) and player_locked(conn, lg, pid, week):
+                raise GameError("His game has started, so he can't be moved this week.")
+            taxi.append(pid)
+            _clean_lineup(lg, roster)
+        else:
+            if pid not in taxi:
+                raise GameError("That player isn't on your taxi squad.")
+            if not _room(lg, roster, 1):
+                raise GameError("Make room on your active roster before promoting him.")
+            taxi.remove(pid)
+        _save_roster(conn, roster)
+        conn.commit()
+        return roster
+
+
 def claim(conn, lg, user, rid, add, drop=None, bid=0):
     with LOCK:
         roster = get_roster(conn, lg["league_id"], rid)
@@ -741,7 +852,11 @@ def _waivers_due(lg):
 def _process_waivers(conn, lg):
     """Award claims. Rolling: best waiver priority wins and goes to the back. FAAB: highest bid wins."""
     faab = lg["settings"]["waiver_type"] == 2
+    reverse = lg["settings"]["waiver_type"] == 1
     rosters = {r["roster_id"]: r for r in get_rosters(conn, lg["league_id"])}
+    if reverse:  # reverse standings: the worst record picks first, every week
+        for i, x in enumerate(reversed(standings(conn, lg))):
+            rosters[x["roster_id"]]["settings"]["waiver_position"] = i + 1
     pending = sorted(transactions(conn, lg["league_id"], status="pending", typ="waiver"), key=lambda t: t["created"])
     week = current_week(conn, lg)
     taken = owners(conn, lg["league_id"])
@@ -780,7 +895,7 @@ def _process_waivers(conn, lg):
         r["settings"]["total_moves"] = r["settings"].get("total_moves", 0) + 1
         if faab:
             r["settings"]["waiver_budget_used"] = r["settings"].get("waiver_budget_used", 0) + bid
-        else:  # winner moves to the back of the line
+        elif not reverse:  # rolling: the winner moves to the back of the line
             p = r["settings"]["waiver_position"]
             for x in rosters.values():
                 if (x["settings"].get("waiver_position") or 0) > p:
@@ -832,6 +947,8 @@ def propose_trade(conn, lg, user, rid, to_rid, give, get):
         mine, theirs = get_roster(conn, lg["league_id"], rid), get_roster(conn, lg["league_id"], to_rid)
         if not can_manage(conn, lg, user, mine) or not theirs or mine["roster_id"] == theirs["roster_id"]:
             raise GameError("Pick one of your teams and a different team to trade with.")
+        if theirs.get("unclaimed"):
+            raise GameError("That team hasn't been claimed yet. Trades with it open once its owner joins.")
         give, get = [str(p) for p in give], [str(p) for p in get]
         if not give and not get:
             raise GameError("Add at least one player to the trade.")
@@ -892,6 +1009,7 @@ def respond_trade(conn, lg, user, txn_id, action, cpu=False):
             a["players"].append(p)
         for x in (a, b):
             x["reserve"] = [p for p in (x.get("reserve") or []) if p in x["players"]]
+            x["taxi"] = [p for p in (x.get("taxi") or []) if p in x["players"]]
             _clean_lineup(lg, x)
             _save_roster(conn, x)
         t["status"] = "complete"
@@ -917,17 +1035,96 @@ def draft_picks(conn, draft_id):
     return [json.loads(r[0]) for r in conn.execute("SELECT data FROM hl_picks WHERE draft_id=? ORDER BY pick_no", (draft_id,))]
 
 
+def pick_label(rnd, n):
+    return f"{rnd}.{n:02d}"
+
+
+def build_order(lg, d):
+    """Every pick of a draft in order. Uses traded picks (a pick keeps its original slot but belongs to
+    the new owner) and bonus picks, which come at the end of their round (e.g. the 2.11 in a 10-team
+    league, won in the in-season tournament)."""
+    teams = d["settings"]["teams"]
+    season = str(d.get("season") or lg["season"])
+    traded = {(int(t["round"]), int(t["roster_id"])): int(t["owner_id"])
+              for t in lg["huddle"].get("traded_picks") or [] if str(t["season"]) == season}
+    bonus = [b for b in lg["huddle"].get("bonus_picks") or [] if str(b["season"]) == season]
+    order = []
+    for rnd in range(1, d["settings"]["rounds"] + 1):
+        slots = list(range(1, teams + 1))
+        if d["type"] == "snake" and rnd % 2 == 0:
+            slots.reverse()
+        for i, slot in enumerate(slots, start=1):
+            orig = int(d["slot_to_roster_id"][str(slot)])
+            order.append({"round": rnd, "slot": slot, "roster_id": traded.get((rnd, orig), orig),
+                          "original_roster_id": orig, "label": pick_label(rnd, i)})
+        for k, b in enumerate(x for x in bonus if int(x["round"]) == rnd):
+            order.append({"round": rnd, "slot": teams + 1 + k, "roster_id": int(b["roster_id"]),
+                          "original_roster_id": int(b["roster_id"]), "label": pick_label(rnd, teams + 1 + k),
+                          "bonus": b.get("reason") or "Bonus pick"})
+    return order
+
+
+def pick_order(d):
+    if d.get("order"):
+        return d["order"]
+    teams = d["settings"]["teams"]  # drafts made before pick orders were stored
+    out = []
+    for n in range(teams * d["settings"]["rounds"]):
+        rnd, idx = n // teams + 1, n % teams
+        slot = idx + 1 if (rnd % 2 == 1 or d["type"] != "snake") else teams - idx
+        rid = d["slot_to_roster_id"][str(slot)]
+        out.append({"round": rnd, "slot": slot, "roster_id": rid, "original_roster_id": rid, "label": pick_label(rnd, idx + 1)})
+    return out
+
+
 def _slot_for(d, pick_no):
-    teams, idx = d["settings"]["teams"], (pick_no - 1) % d["settings"]["teams"]
-    rnd = (pick_no - 1) // teams + 1
-    slot = idx + 1 if (rnd % 2 == 1 or d["type"] != "snake") else teams - idx
-    return rnd, slot, d["slot_to_roster_id"][str(slot)]
+    x = pick_order(d)[pick_no - 1]
+    return x["round"], x["slot"], x["roster_id"]
 
 
-def draft_rankings(conn, lg):
-    """Players ranked for this league's draft by value over replacement, using projections in league scoring."""
+def rookie_ids(conn, season):
+    """Players whose first NFL season is `season` (Sleeper counts years of experience from its current season)."""
+    from . import db
+    st = db.meta_get(conn, "nfl_state", {}) or {}
+    ref = int(st.get("season") or season)
+    return {r[0] for r in conn.execute("SELECT player_id FROM players WHERE years_exp = ? AND pos IN ('QB','RB','WR','TE','K')",
+                                       (ref - int(season),))}
+
+
+def draft_rankings(conn, lg, d=None):
+    """Players ranked for this league's draft by value over replacement, using projections in league scoring.
+    Rookie drafts only include that season's rookies. Before projections exist, trade values rank players."""
     from . import queries
     season = int(lg["season"])
+    d = d or get_draft(conn, lg) or {}
+    rookies = rookie_ids(conn, season) if d.get("pool") == "rookies" else None
+    ranked = _rank_by_projection(conn, lg, season, rookies)
+    if len(ranked) < 2 * lg["total_rosters"] and lg["huddle"]["mode"] == "live":  # (replays never use today's values)
+        ranked = _rank_by_value(conn, lg, rookies) or ranked
+    for i, x in enumerate(ranked):
+        x["rank"] = i + 1
+    return ranked
+
+
+def _rank_by_value(conn, lg, rookies=None):
+    from . import queries
+    sf = "SUPER_FLEX" in lg["roster_positions"] or lg["roster_positions"].count("QB") > 1
+    dyn = lg["settings"].get("type") == 2 or rookies is not None
+    vals = queries.values_map(conn, queries.value_fmt("dynasty" if dyn else "redraft", 2 if sf else 1))
+    info = _player_info(conn, [p for p in vals if not str(p).startswith("fc:")])
+    out = []
+    for pid, v in vals.items():
+        p = info.get(pid) or {}
+        if p.get("pos") not in FANTASY_POS or (rookies is not None and pid not in rookies) or not v.get("value"):
+            continue
+        out.append({"id": pid, "name": p.get("full_name") or pid, "pos": p["pos"], "team": p.get("team"),
+                    "proj": None, "value": v["value"], "vor": round(v["value"] / 40, 1), "inj": p.get("injury_status")})
+    out.sort(key=lambda x: -x["value"])
+    return out
+
+
+def _rank_by_projection(conn, lg, season, rookies=None):
+    from . import queries
     weeks = reg_weeks(lg) + playoff_weeks(lg)
     if lg["huddle"]["mode"] == "replay":
         # Only what was known before the season: the first week's projection, repeated for each week.
@@ -962,7 +1159,7 @@ def draft_rankings(conn, lg):
     out = []
     for pid, v in totals.items():
         p = info.get(pid) or {}
-        if p.get("pos") not in FANTASY_POS or v <= 0:
+        if p.get("pos") not in FANTASY_POS or v <= 0 or (rookies is not None and pid not in rookies):
             continue
         vor = v - repl.get(p["pos"], 0)
         if p["pos"] in ("K", "DEF"):  # kickers and defenses are interchangeable week to week: draft them last
@@ -971,13 +1168,19 @@ def draft_rankings(conn, lg):
                     "team": teams_then.get(pid) or p.get("team"), "proj": round(v, 1), "vor": round(vor, 1),
                     "inj": None if replay else p.get("injury_status")})
     out.sort(key=lambda x: -x["vor"])
-    for i, x in enumerate(out):
-        x["rank"] = i + 1
     return out
 
 
-def _auto_choice(lg, roster_players, avail, info, rnd, rounds):
+def _auto_choice(lg, roster_players, avail, info, rnd, rounds, rookie=False):
     """Best value the team still needs: starters first, depth next, kicker and defense in the final rounds."""
+    if rookie:  # rookie drafts: best player available, nudged toward positions the roster is thin at
+        have = {}
+        for p in roster_players:
+            pos = (info.get(p) or {}).get("pos")
+            have[pos] = have.get(pos, 0) + 1
+        pool = [x for x in avail if x["pos"] not in ("K", "DEF")][:40] or avail[:40]  # nobody spends a rookie pick on a kicker
+        scored = [(x["vor"] * (1.1 if have.get(x["pos"], 0) < 3 else 1.0) * random.uniform(0.97, 1.03), x) for x in pool]
+        return max(scored, key=lambda t: t[0])[1] if scored else None
     slots = starter_slots(lg)
     counts = {}
     for p in roster_players:
@@ -1008,9 +1211,11 @@ def _auto_choice(lg, roster_players, avail, info, rnd, rounds):
 def _record_pick(conn, lg, d, pid, picked_by, auto=False):
     picks = draft_picks(conn, d["draft_id"])
     pick_no = len(picks) + 1
-    rnd, slot, rid = _slot_for(d, pick_no)
+    spot = pick_order(d)[pick_no - 1]
+    rnd, slot, rid = spot["round"], spot["slot"], spot["roster_id"]
     info = _player_info(conn, [pid]).get(pid) or {}
     data = {"draft_id": d["draft_id"], "pick_no": pick_no, "round": rnd, "draft_slot": slot, "roster_id": rid,
+            "label": spot["label"], "original_roster_id": spot.get("original_roster_id", rid), "bonus": spot.get("bonus"),
             "player_id": pid, "picked_by": picked_by or "", "is_keeper": None, "auto": auto,
             "metadata": {"first_name": (info.get("full_name") or "").split(" ")[0],
                          "last_name": " ".join((info.get("full_name") or "").split(" ")[1:]),
@@ -1020,7 +1225,7 @@ def _record_pick(conn, lg, d, pid, picked_by, auto=False):
     r["players"].append(pid)
     _save_roster(conn, r)
     d["last_picked"] = int(time.time() * 1000)
-    if pick_no >= d["settings"]["rounds"] * d["settings"]["teams"]:
+    if pick_no >= len(pick_order(d)):
         _complete_draft(conn, lg, d)
     _save_draft(conn, d)
     return data
@@ -1031,10 +1236,16 @@ def _complete_draft(conn, lg, d):
     lg = get_league(conn, lg["league_id"])
     lg["status"] = "in_season"
     week = current_week(conn, lg)
-    slot_of = {v: int(k) for k, v in d["slot_to_roster_id"].items()}
+    slot_of = {int(v): int(k) for k, v in d["slot_to_roster_id"].items()}
     n = len(slot_of)
+    vals = None
     for r in get_rosters(conn, lg["league_id"]):
         r["settings"]["waiver_position"] = n - slot_of[r["roster_id"]] + 1  # reverse draft order
+        if auto_managed(r) and not _room(lg, r, 0):  # computer teams cut down to the roster limit
+            vals = vals if vals is not None else {x["id"]: x["vor"] for x in _rank_by_value(conn, lg) or []}
+            while not _room(lg, r, 0):
+                cut = min(active_players(r), key=lambda p: vals.get(p, -999))
+                _do_drop(conn, lg, r, cut)
         r["starters"] = best_lineup(conn, lg, r, week)
         _save_roster(conn, r)
     lg["huddle"]["cpu_lineup_week"] = week
@@ -1051,11 +1262,11 @@ def _run_auto(conn, lg, d):
         r = get_roster(conn, lg["league_id"], rid)
         if not (r.get("cpu") or r.get("autopick")):
             return
-        ranked = ranked or draft_rankings(conn, lg)
-        taken = {p["player_id"] for p in picks}
+        ranked = ranked or draft_rankings(conn, lg, d)
+        taken = {p["player_id"] for p in picks} | set(owners(conn, lg["league_id"]))
         avail = [x for x in ranked if x["id"] not in taken]
         info = _player_info(conn, r["players"])
-        choice = _auto_choice(lg, r["players"], avail, info, rnd, d["settings"]["rounds"])
+        choice = _auto_choice(lg, r["players"], avail, info, rnd, d["settings"]["rounds"], d.get("pool") == "rookies")
         if not choice:
             return
         _record_pick(conn, lg, d, choice["id"], None, auto=True)
@@ -1074,11 +1285,17 @@ def start_draft(conn, lg, user, randomize=True):
                 r["cpu"] = True
                 r["metadata"]["team_name"] = r["metadata"].get("team_name") or f"CPU Team {r['roster_id']}"
                 _save_roster(conn, r)
-        order = [r["roster_id"] for r in rosters]
-        if randomize:
-            random.shuffle(order)
         d = get_draft(conn, lg)
+        if d.get("order_set") and d.get("slot_to_roster_id"):  # next-season drafts: order already decided
+            order = [int(d["slot_to_roster_id"][str(i + 1)]) for i in range(len(rosters))]
+        else:
+            order = [r["roster_id"] for r in rosters]
+            if randomize:
+                random.shuffle(order)
         d["slot_to_roster_id"] = {str(i + 1): rid for i, rid in enumerate(order)}
+        d["order"] = build_order(lg, d)
+        if d.get("pool") == "rookies" and not draft_rankings(conn, lg, d):
+            raise GameError(f"The {lg['season']} rookies aren't in the player list yet. They're added after the NFL draft in late April.")
         d["draft_order"] = {(r.get("owner_id") or f"cpu{r['roster_id']}"): order.index(r["roster_id"]) + 1 for r in rosters}
         d["status"] = "drafting"
         d["start_time"] = int(time.time() * 1000)
@@ -1095,8 +1312,9 @@ def on_the_clock(conn, lg, d):
     if d["status"] != "drafting":
         return None
     n = len(draft_picks(conn, d["draft_id"])) + 1
-    rnd, slot, rid = _slot_for(d, n)
-    return {"pick_no": n, "round": rnd, "slot": slot, "roster_id": rid}
+    x = pick_order(d)[n - 1]
+    return {"pick_no": n, "round": x["round"], "slot": x["slot"], "roster_id": x["roster_id"], "label": x["label"],
+            "bonus": x.get("bonus"), "original_roster_id": x.get("original_roster_id")}
 
 
 def make_pick(conn, lg, user, pid=None, auto=False):
@@ -1109,15 +1327,18 @@ def make_pick(conn, lg, user, pid=None, auto=False):
         r = get_roster(conn, lg["league_id"], clock["roster_id"])
         if not (owns(r, user) or is_commish(lg, user)):  # the commissioner can pick for anyone
             raise GameError("It isn't your pick.")
-        taken = {p["player_id"] for p in draft_picks(conn, d["draft_id"])}
+        taken = {p["player_id"] for p in draft_picks(conn, d["draft_id"])} | set(owners(conn, lg["league_id"]))
         if auto or not pid:
-            avail = [x for x in draft_rankings(conn, lg) if x["id"] not in taken]
-            choice = _auto_choice(lg, r["players"], avail, _player_info(conn, r["players"]), clock["round"], d["settings"]["rounds"])
+            avail = [x for x in draft_rankings(conn, lg, d) if x["id"] not in taken]
+            choice = _auto_choice(lg, r["players"], avail, _player_info(conn, r["players"]), clock["round"], d["settings"]["rounds"],
+                                  d.get("pool") == "rookies")
             pid = choice["id"] if choice else None
         if not pid or pid in taken:
             raise GameError("That player has already been drafted.")
         if (_player_info(conn, [pid]).get(pid) or {}).get("pos") not in FANTASY_POS:
             raise GameError("Pick a QB, RB, WR, TE, K or DEF.")
+        if d.get("pool") == "rookies" and pid not in rookie_ids(conn, int(lg["season"])):
+            raise GameError("This is a rookie draft: only first-year players can be picked.")
         _record_pick(conn, lg, d, pid, user["user_id"], auto=auto)
         _run_auto(conn, lg, d)
         _save_draft(conn, d)
@@ -1153,8 +1374,8 @@ def create_league(conn, user, p):
     elif not conn.execute("SELECT 1 FROM stats WHERE season=? LIMIT 1", (season,)).fetchone():
         raise GameError(f"There are no stats for {season} to replay.")
     teams = int(p.get("teams") or 10)
-    if teams < 2 or teams > 16 or teams % 2:
-        raise GameError("Pick an even number of teams from 2 to 16.")
+    if teams < 2 or teams > 32:
+        raise GameError("Leagues can have 2 to 32 teams.")
     positions = p.get("roster_positions") or ROSTER_PRESETS.get(p.get("roster_preset") or "standard")
     positions = [x for x in positions if x in SLOT_ELIGIBLE or x in ("BN", "IR")]
     if not [x for x in positions if x in SLOT_ELIGIBLE]:
@@ -1166,8 +1387,8 @@ def create_league(conn, user, p):
         except (TypeError, ValueError):
             pass
     playoff_teams = int(p.get("playoff_teams") or (6 if teams >= 8 else 4 if teams >= 4 else 2))
-    if playoff_teams not in PLAYOFF_ROUNDS or playoff_teams > teams:
-        raise GameError("Playoffs can have 2, 4, 6 or 8 teams (no more than the league size).")
+    if playoff_teams < 2 or playoff_teams > teams:
+        raise GameError("Playoffs need at least 2 teams, and no more than the league size.")
     if mode == "live":
         start = max(int(p.get("start_week") or 1), wi["upcoming"] or wi["week"] or 1)
         kicks = kickoffs(conn, season, start)
@@ -1177,7 +1398,7 @@ def create_league(conn, user, p):
             raise GameError("The regular season is almost over. Try a replay of a past season instead.")
     else:
         start = int(p.get("start_week") or 1)
-    rounds = PLAYOFF_ROUNDS[playoff_teams]
+    rounds = playoff_rounds(playoff_teams)
     pws = int(p.get("playoff_week_start") or max(start + 1, 15))
     pws = min(pws, 18 - rounds + 1)
     if pws <= start:
@@ -1190,9 +1411,14 @@ def create_league(conn, user, p):
         "season_type": "regular", "status": "pre_draft", "total_rosters": teams, "roster_positions": positions,
         "scoring_settings": scoring, "draft_id": did, "avatar": None, "previous_league_id": None,
         "settings": {"num_teams": teams, "playoff_teams": playoff_teams, "playoff_week_start": pws, "start_week": start,
-                     "trade_deadline": int(p.get("trade_deadline") or max(start, pws - 2)), "waiver_type": 2 if p.get("waiver_type") == "faab" else 0,
+                     "trade_deadline": int(p.get("trade_deadline") or max(start, pws - 2)),
+                     "waiver_type": {"faab": 2, "reverse": 1}.get(p.get("waiver_type"), 0),
                      "waiver_budget": int(p.get("waiver_budget") or 100), "type": 2 if p.get("type") == "dynasty" else 0,
-                     "draft_rounds": sum(1 for x in positions if x != "IR"), "reserve_slots": positions.count("IR")},
+                     "draft_rounds": sum(1 for x in positions if x != "IR"), "reserve_slots": positions.count("IR"),
+                     "playoff_seed_type": 0 if p.get("playoff_seeding") == "fixed" else 1,
+                     "league_average_match": 1 if p.get("median") else 0,
+                     "taxi_slots": max(0, min(10, int(p.get("taxi_slots") or 0))) if p.get("type") == "dynasty" else 0,
+                     "taxi_years": 1, "rookie_rounds": max(1, min(10, int(p.get("rookie_rounds") or 4)))},
         "huddle": {"mode": mode, "week": start, "invite_code": secrets.token_hex(3).upper(), "commissioner_id": user["user_id"],
                    "finalized_week": start - 1, "bracket": None, "champion": None},
     }
@@ -1214,29 +1440,149 @@ def create_league(conn, user, p):
     return lg
 
 
-def join_league(conn, user, code, name=None):
-    if not user:
-        raise GameError("Sign in to join a league.")
+def league_by_code(conn, code):
     code = (code or "").strip().upper()
     for r in conn.execute("SELECT data FROM hl_leagues"):
         lg = json.loads(r[0])
-        if lg["huddle"]["invite_code"] != code:
-            continue
-        with LOCK:
-            rosters = get_rosters(conn, lg["league_id"])
-            if any(x.get("owner_id") == user["user_id"] for x in rosters):
-                return lg
-            seat = next((x for x in rosters if not x.get("owner_id") and not x.get("cpu")), None) or \
-                next((x for x in rosters if x.get("cpu")), None)
+        if code and lg["huddle"]["invite_code"] == code:
+            return lg
+    raise GameError("No league has that invite code.")
+
+
+def seat_kind(r):
+    return "taken" if r.get("owner_id") else "unclaimed" if r.get("unclaimed") else "cpu" if r.get("cpu") else "open"
+
+
+def invite_info(conn, user, code):
+    """What someone with an invite code sees before joining: the league and the teams they can take."""
+    lg = league_by_code(conn, code)
+    rosters = get_rosters(conn, lg["league_id"])
+    return {"league": {"name": lg["name"], "season": lg["season"], "mode": lg["huddle"]["mode"], "status": lg["status"],
+                       "teams": lg["total_rosters"], "imported": bool(lg["huddle"].get("imported_from"))},
+            "already_in": any(owns(x, user) for x in rosters),
+            "seats": [{"roster_id": x["roster_id"], "team_name": team_name(x), "kind": seat_kind(x),
+                       "sleeper_owner": (x.get("metadata") or {}).get("sleeper_owner"), "players": len(x["players"])}
+                      for x in rosters]}
+
+
+def join_league(conn, user, code, name=None, roster_id=None):
+    if not user:
+        raise GameError("Sign in to join a league.")
+    lg = league_by_code(conn, code)
+    with LOCK:
+        rosters = get_rosters(conn, lg["league_id"])
+        if any(owns(x, user) for x in rosters):
+            return lg
+        if roster_id:
+            seat = next((x for x in rosters if x["roster_id"] == int(roster_id)), None)
+            if not seat or seat.get("owner_id"):
+                raise GameError("Someone already has that team. Pick another one.")
+        else:
+            if any(x.get("unclaimed") for x in rosters):
+                raise GameError("Pick which team is yours.")
+            seat = next((x for x in rosters if seat_kind(x) == "open"), None) or next((x for x in rosters if x.get("cpu")), None)
             if not seat:
                 raise GameError("That league is full.")
-            seat["owner_id"] = user["user_id"]
-            seat["cpu"] = False
+        claimed = seat.get("unclaimed")
+        seat["owner_id"] = user["user_id"]
+        seat["cpu"] = False
+        seat.pop("unclaimed", None)
+        seat["autopick"] = False
+        if name or not claimed:  # imported teams keep their name unless you give a new one
             seat["metadata"]["team_name"] = (name or f"{user['display_name']}'s Team")[:40]
-            _save_roster(conn, seat)
-            conn.commit()
-        return lg
-    raise GameError("No league has that invite code.")
+        _save_roster(conn, seat)
+        conn.commit()
+    return lg
+
+
+def final_ranking(conn, lg):
+    """Roster ids from first place to last: playoff results first, then regular-season standings."""
+    st = [x["roster_id"] for x in standings(conn, lg)]
+    br = lg["huddle"].get("bracket")
+    if not br:
+        return st
+    seeds = br["seeds"]
+    went_out = {}
+    for i, rnd in enumerate(br["rounds"]):
+        for g in rnd["games"]:
+            if g.get("winner"):
+                went_out[g["teams"][1] if g["winner"] == g["teams"][0] else g["teams"][0]] = i
+    champ = lg["huddle"].get("champion")
+    playoff = sorted(seeds, key=lambda r: (-(999 if r == champ else went_out.get(r, -1)), seeds.index(r)))
+    return playoff + [r for r in st if r not in seeds]
+
+
+def renew_league(conn, lg, user, p=None):
+    """Start the league's next season: same teams, owners and settings. Dynasty rosters carry over and
+    the draft is a rookie draft in reverse order of finish; redraft leagues draft from scratch.
+    Picks traded for that season and bonus picks (like the tournament's 2.11) go into its draft."""
+    p = p or {}
+    if not is_commish(lg, user):
+        raise GameError("Only the commissioner can start the next season.")
+    if lg["status"] != "complete":
+        raise GameError("You can start next season once this one is over.")
+    nxt = lg["huddle"].get("next_league_id")
+    if nxt and get_league(conn, nxt):
+        return get_league(conn, nxt)
+    from . import queries
+    wi = queries.week_info(conn)
+    season = int(lg["season"]) + 1
+    mode = lg["huddle"]["mode"]
+    if mode == "replay" and not conn.execute("SELECT 1 FROM stats WHERE season=? LIMIT 1", (season,)).fetchone():
+        if season < int(wi["season"]):
+            raise GameError(f"There are no {season} stats to replay.")
+        mode = "live"  # the next season is the real one
+    dynasty = lg["settings"].get("type") == 2
+    old_start = lg["settings"]["start_week"]
+    s = dict(lg["settings"], start_week=1)
+    if old_start != 1:  # a league that started mid-season gets a full season next time
+        s["playoff_week_start"] = min(15, 18 - playoff_rounds(s["playoff_teams"]) + 1)
+        s["trade_deadline"] = max(1, s["playoff_week_start"] - 4)
+    keep = lambda xs: [x for x in xs or [] if int(x["season"]) >= season]
+    t = lg["huddle"].get("tournament")
+    new = dict(lg, league_id=_id("hl"), draft_id=_id("hd"), season=str(season), status="pre_draft",
+               previous_league_id=lg["league_id"], settings=s)
+    new["huddle"] = {"mode": mode, "week": 1, "invite_code": secrets.token_hex(3).upper(),
+                     "commissioner_id": lg["huddle"]["commissioner_id"], "finalized_week": 0, "bracket": None, "champion": None,
+                     "traded_picks": keep(lg["huddle"].get("traded_picks")), "bonus_picks": keep(lg["huddle"].get("bonus_picks")),
+                     "history": (lg["huddle"].get("history") or []) + [{
+                         "season": lg["season"], "champion": team_name(get_roster(conn, lg["league_id"], lg["huddle"]["champion"]))
+                         if lg["huddle"].get("champion") else None,
+                         "tournament": (t or {}).get("champion_name")}]}
+    if t:  # same tournament next year
+        from . import tournament
+        new["huddle"]["tournament"] = tournament.fresh_copy(t)
+    ranking = final_ranking(conn, lg)
+    if dynasty:
+        draft = {"type": p.get("draft_type") or s.get("rookie_draft_type") or "linear", "pool": "rookies",
+                 "rounds": int(s.get("rookie_rounds") or 4)}
+        order = list(reversed(ranking))  # worst finish picks first
+    else:
+        draft = {"type": "snake", "pool": "all", "rounds": s["draft_rounds"]}
+        order = list(reversed(ranking)) if p.get("order") == "reverse" else None
+    with LOCK:
+        _save_league(conn, new)
+        for r in get_rosters(conn, lg["league_id"]):
+            x = {"league_id": new["league_id"], "roster_id": r["roster_id"], "owner_id": r.get("owner_id"),
+                 "co_owners": r.get("co_owners") or [], "cpu": r.get("cpu", False), "metadata": dict(r.get("metadata") or {}),
+                 "players": list(r["players"]) if dynasty else [], "reserve": list(r.get("reserve") or []) if dynasty else [],
+                 "taxi": list(r.get("taxi") or []) if dynasty else [], "starters": ["0"] * len(starter_slots(new)),
+                 "settings": {"wins": 0, "losses": 0, "ties": 0, "fpts": 0, "fpts_decimal": 0, "fpts_against": 0,
+                              "fpts_against_decimal": 0, "waiver_position": r["roster_id"], "waiver_budget_used": 0, "total_moves": 0}}
+            if r.get("unclaimed"):
+                x["unclaimed"] = True
+            _save_roster(conn, x)
+        _save_draft(conn, {"draft_id": new["draft_id"], "league_id": new["league_id"], "season": str(season), "type": draft["type"],
+                           "pool": draft["pool"], "status": "pre_draft",
+                           "settings": {"rounds": draft["rounds"], "teams": new["total_rosters"]},
+                           "slot_to_roster_id": {str(i + 1): rid for i, rid in enumerate(order)} if order else {},
+                           "order_set": bool(order), "draft_order": {}, "start_time": None})
+        _make_schedule(conn, new)
+        lg = get_league(conn, lg["league_id"])
+        lg["huddle"]["next_league_id"] = new["league_id"]
+        _save_league(conn, lg)
+        conn.commit()
+    return new
 
 
 def my_leagues(conn, user):
@@ -1308,7 +1654,9 @@ def users_view(conn, lg):
                         "avatar": None, "is_owner": r["owner_id"] == lg["huddle"]["commissioner_id"],
                         "metadata": {"team_name": team_name(r)}, "league_id": lg["league_id"]})
         else:
-            out.append({"user_id": f"cpu{r['roster_id']}", "username": None, "display_name": "Computer" if r.get("cpu") else "Open seat",
+            out.append({"user_id": f"cpu{r['roster_id']}", "username": None,
+                        "display_name": f"Unclaimed ({(r.get('metadata') or {}).get('sleeper_owner') or 'imported'})" if r.get("unclaimed")
+                        else "Computer" if r.get("cpu") else "Open seat",
                         "avatar": None, "is_owner": False, "is_bot": True, "metadata": {"team_name": team_name(r)},
                         "league_id": lg["league_id"]})
     return out

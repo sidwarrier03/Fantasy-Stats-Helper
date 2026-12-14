@@ -63,5 +63,6 @@ def matchups(conn, league_id, week):
 
 def traded_picks(conn, league_id):
     if hosted.is_hosted(league_id):
-        return []
+        lg = hosted.get_league(conn, league_id)
+        return (lg or {}).get("huddle", {}).get("traded_picks") or []
     return cached(conn, f"/league/{league_id}/traded_picks", 3600) or []

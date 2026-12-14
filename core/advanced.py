@@ -18,7 +18,7 @@ import time
 import unicodedata
 
 from . import db
-from .net import get_bytes
+from .net import get_bytes, remote_version
 
 NFLVERSE = "https://github.com/nflverse/nflverse-data/releases/download"
 ID_MAP_URL = "https://raw.githubusercontent.com/dynastyprocess/data/master/files/db_playerids.csv"
@@ -137,6 +137,40 @@ def _done(conn, key):
     conn.commit()
 
 
+CHECK_EVERY = HOUR       # how often to ask nflverse whether the current season's files changed
+FALLBACK_EVERY = 12 * HOUR  # if that check isn't possible, re-download on a timer instead
+
+
+def _changed(conn, key, urls, force, playing):
+    """Current-season files: True when nflverse has published a new version since the last download.
+
+    Never while games are being played (live box scores come from Sleeper; these files only change
+    after games). Otherwise asks at most hourly, with a 1-byte download per file."""
+    if force:
+        return True
+    if playing or not _due(conn, key + ":check", CHECK_EVERY, False):
+        return False
+    versions = [remote_version(u) for u in urls]
+    _done(conn, key + ":check")
+    if any(v is None for v in versions):  # couldn't tell; fall back to a timer
+        return _due(conn, key, FALLBACK_EVERY, False)
+    seen = "|".join(versions)
+    db.meta_set(conn, key + ":seen", seen)
+    return seen != db.meta_get(conn, key + ":version")
+
+
+def _remember_version(conn, key, urls):
+    """After a download: remember which version we have (from the check, or by asking now)."""
+    seen = db.meta_get(conn, key + ":seen")
+    if not seen:
+        vs = [remote_version(u) for u in urls]
+        seen = "|".join(vs) if all(vs) else None
+    if seen:
+        db.meta_set(conn, key + ":version", seen)
+        db.meta_set(conn, key + ":seen", None)
+        conn.commit()
+
+
 # ---------------------------------------------------------------------- player ids
 def sync_ids(conn, note, force=False):
     """Crosswalk NFL (gsis) and PFR ids to Sleeper ids."""
@@ -196,12 +230,21 @@ def _id_lookup(conn):
 
 
 # ---------------------------------------------------------------------- play-by-play + PFR
-def sync_season(conn, season, current, note, force=False):
-    """Download and aggregate one season. Past seasons are processed once; the current one every 12 hours."""
+PFR_KINDS = ("pass", "rush", "rec")
+
+
+def _season_urls(season):
+    return [f"{NFLVERSE}/pbp/play_by_play_{season}.csv.gz"] + \
+           [f"{NFLVERSE}/pfr_advstats/advstats_week_{k}_{season}.csv" for k in PFR_KINDS]
+
+
+def sync_season(conn, season, current, note, force=False, playing=False):
+    """Download and aggregate one season. Past seasons are processed once; the current one whenever
+    nflverse publishes new files after games (checked hourly, never during games)."""
     key = f"adv:{season}"
     if not current and db.meta_get(conn, key + ":final") and not force:
         return
-    if current and not _due(conn, key, 12 * HOUR, force):
+    if current and not _changed(conn, key, _season_urls(season), force, playing):
         return
     note(f"Play-by-play {season} (EPA, success rate, air yards)")
     data = get_bytes(f"{NFLVERSE}/pbp/play_by_play_{season}.csv.gz")
@@ -357,6 +400,8 @@ def sync_season(conn, season, current, note, force=False):
         f"INSERT INTO team_adv_week VALUES({','.join('?' * (4 + len(TEAM_COLS)))})",
         [(season, w, t, s, *[v[c] for c in TEAM_COLS]) for (w, t, s), v in teams.items()])
     _done(conn, key)
+    if current:
+        _remember_version(conn, key, _season_urls(season))
     if not current:
         db.meta_set(conn, key + ":final", True)
         conn.commit()
@@ -364,8 +409,12 @@ def sync_season(conn, season, current, note, force=False):
 
 
 # ---------------------------------------------------------------------- Next Gen Stats
-def sync_ngs(conn, seasons, note, force=False):
-    if not _due(conn, "adv_ngs", 12 * HOUR, force):
+def _ngs_urls():
+    return [f"{NFLVERSE}/nextgen_stats/ngs_{kind}.csv.gz" for kind in NGS_FIELDS]
+
+
+def sync_ngs(conn, seasons, note, force=False, playing=False):
+    if not _changed(conn, "adv_ngs", _ngs_urls(), force, playing):
         return
     gsis_to_sleeper, _ = _id_lookup(conn)
     keep = {str(s) for s in seasons}
@@ -388,15 +437,19 @@ def sync_ngs(conn, seasons, note, force=False):
         conn.execute(f"DELETE FROM ngs_season WHERE season IN ({','.join('?' * len(keep))})", [int(s) for s in keep])
         conn.executemany("INSERT OR REPLACE INTO ngs_season VALUES(?,?,?,?)", rows)
     _done(conn, "adv_ngs")
+    _remember_version(conn, "adv_ngs", _ngs_urls())
 
 
-def sync_all(conn, seasons, current_season, note, force=False):
+def sync_all(conn, seasons, current_season, note, force=False, playing=False):
     ensure_schema(conn)
-    sync_ids(conn, note, force)
+    if playing and not force:
+        note("Advanced stats will update after today's games")
+    if not playing:
+        sync_ids(conn, note, force)
     redo = not db.meta_get(conn, "adv:weather_v1")  # one-time re-import so past seasons get game weather
     for s in seasons:
-        sync_season(conn, s, s == current_season, note, force or redo)
+        sync_season(conn, s, s == current_season, note, force or redo, playing)
     if redo:
         db.meta_set(conn, "adv:weather_v1", True)
         conn.commit()
-    sync_ngs(conn, seasons, note, force)
+    sync_ngs(conn, seasons, note, force, playing)

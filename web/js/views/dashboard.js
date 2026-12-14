@@ -6,15 +6,18 @@ export async function render(root) {
   const d = await L.api("dashboard");
   const wk = d.week;
   const valueLabel = `${L.settings.fmt === "dynasty" ? "Dynasty" : "Redraft"} ${L.settings.qb === "2" ? "SF" : "1QB"}`;
-  const gameDay = (g) => new Date(`${g.date}T12:00:00`).toLocaleDateString(undefined, { weekday: "short" });
-  const done = d.games.filter((g) => g.status === "complete").length;
+  const gameDay = (g) => g.kickoff ? new Date(g.kickoff * 1000).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" })
+    : new Date(`${g.date}T12:00:00`).toLocaleDateString(undefined, { weekday: "short" });
+  const done = d.games.filter((g) => g.state === "final").length;
+  const nowLive = d.games.filter((g) => g.state === "live").length;
+  L.onLive(d.live || nowLive ? () => render(root) : null);
 
   root.innerHTML = `
     <section class="hero">
       <div>
         <div class="eyebrow">${wk.season} NFL season · ${L.esc(L.scoringLabel())}</div>
         <div class="big">Week <em>${wk.upcoming || wk.week}</em> ${wk.upcoming ? "is on" : "is wrapped"}</div>
-        <div class="muted">${wk.last_done ? `Week ${wk.last_done} stats are final.` : ""} ${d.games.length ? `${done} of ${d.games.length} games played this week.` : ""}</div>
+        <div class="muted">${wk.last_done ? `Week ${wk.last_done} stats are final.` : ""} ${d.games.length ? `${done} of ${d.games.length} games played this week.` : ""}${nowLive ? ` <span class="pill live">${nowLive} live now</span>` : ""}</div>
       </div>
       <div class="toolbar">
         <a class="btn primary" href="#start-sit">Start / Sit</a>
@@ -25,16 +28,16 @@ export async function render(root) {
 
     <div class="grid g3">
       <section class="card span2">
-        <div class="card-head"><h2>Top scorers · ${d.top_week.season} week ${d.top_week.week}</h2>
+        <div class="card-head"><h2>Top scorers · ${d.top_week.season} week ${d.top_week.week}${d.top_week.live ? ` <span class="pill live">Live</span>` : ""}</h2>
           ${L.seg("toppos", ["QB", "RB", "WR", "TE"].map((p) => [p, p]), topPos)}</div>
         <div class="list" id="top-list"></div>
       </section>
       <section class="card">
         <div class="card-head"><h2>This week's games</h2><span class="sub">Week ${wk.upcoming || wk.week}</span></div>
         <div class="list">${d.games.map((g) => `
-          <div class="li"><span class="rank-n small">${gameDay(g)}</span>
+          <div class="li"><span class="rank-n small" style="min-width:5.5em">${gameDay(g)}</span>
             <div class="grow">${L.esc(g.away)} <span class="muted">at</span> ${L.esc(g.home)}</div>
-            ${g.status === "complete" ? `<span class="pill">Final</span>` : `<span class="pill accent">Upcoming</span>`}</div>`).join("") || `<div class="muted">No games scheduled.</div>`}
+            ${g.state === "final" ? `<span class="pill">Final</span>` : g.state === "live" ? `<span class="pill live">Live</span>` : `<span class="pill accent">Upcoming</span>`}</div>`).join("") || `<div class="muted">No games scheduled.</div>`}
         </div>
       </section>
     </div>
