@@ -64,6 +64,7 @@ export async function render(root, [id]) {
       </section>
     </div>
 
+    <div id="hl-status"></div>
     ${advancedCard(p, cur)}
 
     <div class="grid g2">
@@ -164,6 +165,7 @@ export async function render(root, [id]) {
     ],
   });
   L.onSeg(root, { season: (v) => { season = +v; draw(); } });
+  hostedStatus(root, p);
 }
 
 const tile = (l, v, sub) => `<div class="stat-tile"><span class="l">${l}</span><span class="v">${v}</span><span class="small muted">${sub}</span></div>`;
@@ -212,4 +214,25 @@ function advancedCard(p, cur) {
   return `<section class="card"><div class="card-head"><h2>Advanced · ${cur.season}</h2>
     <span class="sub">Play-by-play, Pro-Football-Reference and Next Gen Stats via nflverse · <a href="#stats" style="color:var(--accent)">compare in the Stats Database</a></span></div>
     <div class="grid g4" style="gap:10px">${tiles.map(([l, v, s]) => tile(l, v, s)).join("")}</div></section>`;
+}
+
+// "In your Huddle leagues": this player's status in each hosted league you play in, with the next step.
+export async function hostedStatus(root, p) {
+  const el = root.querySelector("#hl-status");
+  if (!el || !L.auth.me) return;
+  let d;
+  try { d = await L.api("hl/player", { player: p.player_id }); } catch { return; }
+  if (!d.leagues.length) return;
+  const row = (x) => {
+    const base = `#hl/${encodeURIComponent(x.league_id)}`;
+    let status, action = "";
+    if (x.status === "yours") { status = `<span class="pill accent">On your team</span>`; action = `<a class="btn sm" href="${base}/team">Set lineup</a>`; }
+    else if (x.status === "rostered") { status = `<span class="pill">On ${L.esc(x.team_name)}</span>`; action = x.my_roster && x.league_status === "in_season" ? `<a class="btn sm" href="${base}/trades/${x.owner_roster}/${encodeURIComponent(p.player_id)}">Offer a trade</a>` : ""; }
+    else if (x.league_status !== "in_season") { status = `<span class="pill">Undrafted</span>`; action = `<a class="btn sm" href="${base}/draft">Draft room</a>`; }
+    else { status = x.status === "waivers" ? `<span class="pill warn">On waivers</span>` : `<span class="pill good">Free agent</span>`;
+      action = `<a class="btn sm primary" href="${base}/players/${encodeURIComponent(p.full_name)}">${x.status === "waivers" ? "Claim" : "Add"}</a>`; }
+    return `<div class="li"><div class="grow"><a href="${base}"><b>${L.esc(x.league)}</b></a></div>${status}${action}</div>`;
+  };
+  el.innerHTML = `<section class="card"><div class="card-head"><h2>In your Huddle leagues</h2><a class="sub" href="#hl">All leagues →</a></div>
+    <div class="list">${d.leagues.map(row).join("")}</div></section>`;
 }

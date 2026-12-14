@@ -124,7 +124,13 @@ def sync_forecasts(conn, note, force=False):
         "timezone": "America/New_York",  # nflverse kickoff times are US Eastern
         "start_date": min(g["gameday"] for g in games), "end_date": max(g["gameday"] for g in games),
     }
-    data = get_json(f"{FORECAST_URL}?{urllib.parse.urlencode(params)}", timeout=40)
+    try:
+        data = get_json(f"{FORECAST_URL}?{urllib.parse.urlencode(params)}", timeout=40, retries=2)
+    except Exception as e:  # the forecast service is busy or unreachable: keep the last forecast, retry in ~30 minutes
+        note(f"Weather forecast unavailable right now ({e.__class__.__name__}); will retry")
+        db.meta_set(conn, "last:forecast", time.time() - 1.5 * HOUR)
+        conn.commit()
+        return
     data = data if isinstance(data, list) else [data]
     out = []
     for g, loc in zip(games, data):

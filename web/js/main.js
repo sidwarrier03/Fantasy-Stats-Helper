@@ -11,6 +11,7 @@ const ROUTES = {
   trade: { label: "Trade Calculator", icon: I('<path d="M7 7h13l-4-4M17 17H4l4 4"/>'), load: () => import("./views/trade.js") },
   "start-sit": { label: "Start / Sit", icon: I('<path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>'), load: () => import("./views/startsit.js") },
   waivers: { label: "Waiver Wire", icon: I('<path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/>'), load: () => import("./views/waivers.js") },
+  hl: { label: "Huddle Leagues", icon: I('<path d="M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0V4z"/><path d="M17 5h3v2a3 3 0 0 1-3 3M7 5H4v2a3 3 0 0 0 3 3"/>'), load: () => import("./views/hl.js") },
   leagues: { label: "My Leagues", icon: I('<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/>'), load: () => import("./views/leagues.js") },
   portfolio: { label: "Portfolio", icon: I('<path d="M21 12a9 9 0 1 1-9-9v9z"/><path d="M12 3a9 9 0 0 1 9 9h-9z"/>'), load: () => import("./views/portfolio.js") },
   sql: { label: "SQL Console", icon: I('<path d="M4 17l6-6-6-6M12 19h8"/>'), load: () => import("./views/sql.js") },
@@ -20,6 +21,7 @@ const ROUTES = {
 const GROUPS = [
   ["Overview", ["dashboard"]],
   ["Research", ["stats", "rankings", "compare", "teams", "sos"]],
+  ["Play", ["hl"]],
   ["Tools", ["trade", "start-sit", "waivers"]],
   ["My teams", ["leagues", "portfolio"]],
   ["Data", ["sql"]],
@@ -36,7 +38,7 @@ function renderNav(active) {
 
 function renderSettings() {
   const s = L.settings;
-  const leagueOpts = s.leagues.map((l) => `<option value="league:${L.esc(l.id)}" ${s.scoring === `league:${l.id}` ? "selected" : ""}>${L.esc(l.name)}</option>`).join("");
+  const leagueOpts = L.allLeagues().map((l) => `<option value="league:${L.esc(l.id)}" ${s.scoring === `league:${l.id}` ? "selected" : ""}>${L.esc(l.name)}</option>`).join("");
   const el = document.getElementById("settings");
   el.innerHTML = `${L.seg("fmt", [["dynasty", "Dynasty"], ["redraft", "Redraft"]], s.fmt)}
     ${L.seg("qb", [["1", "1QB"], ["2", "Superflex"]], s.qb)}
@@ -46,9 +48,16 @@ function renderSettings() {
       <option value="std" ${s.scoring === "std" ? "selected" : ""}>Standard</option>
       ${leagueOpts ? `<optgroup label="My league scoring">${leagueOpts}</optgroup>` : ""}
     </select>
-    <button class="btn ghost" id="theme-btn" title="Switch light / dark" aria-label="Switch theme">${I('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>')}</button>`;
+    <button class="btn ghost" id="theme-btn" title="Switch light / dark" aria-label="Switch theme">${I('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>')}</button>
+    ${L.auth.me ? `<a class="btn sm ghost" href="#hl" title="Signed in">${I('<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>')}${L.esc(L.auth.me.display_name)}</a><button class="btn sm ghost" id="signout-btn">Sign out</button>`
+      : `<a class="btn sm" href="#hl">Sign in</a>`}`;
   L.onSeg(el, { fmt: (v) => L.setSetting({ fmt: v }), qb: (v) => L.setSetting({ qb: v }) });
   el.querySelector("#scoring-select").onchange = (e) => L.setSetting({ scoring: e.target.value });
+  el.querySelector("#signout-btn")?.addEventListener("click", async () => {
+    await L.api("auth/logout", {}, {});
+    await L.loadMe();
+    location.hash = "#hl";
+  });
   el.querySelector("#theme-btn").onclick = () => {
     const root = document.documentElement;
     const next = root.dataset.theme === "dark" ? "light" : "dark";
@@ -145,5 +154,6 @@ document.getElementById("scrim").onclick = () => document.body.classList.remove(
 L.onSettings(() => { renderSettings(); route(); });
 window.addEventListener("hashchange", route);
 window.addEventListener("huddle:leagues", renderSettings);
+window.addEventListener("huddle:auth", renderSettings);
 renderSettings();
-poll().then(route);
+L.loadMe().finally(() => poll().then(route));

@@ -2,7 +2,9 @@
 
 A fantasy football stats database you run on your own computer. It downloads player stats, projections, injuries and trade values, keeps them up to date by itself, and gives you a browser app with tools for both **dynasty** and **redraft** leagues.
 
-No accounts, no API keys, no installs. You only need Python 3.9 or newer.
+It can also **host your own fantasy league** for you and your friends (draft, lineups, waivers, trades, weekly matchups and playoffs), scored from the same real NFL stats.
+
+No API keys, no installs. You only need Python 3.9 or newer.
 
 ## Start it
 
@@ -36,7 +38,7 @@ The first start builds the database (about 30 seconds). After that it opens inst
 
 | Data | Source | Refreshed |
 |---|---|---|
-| Weekly box scores (2 past seasons + this one) | Sleeper | Hourly while a week's games are being played; a finished week is locked in 4 days after its last game, once stat corrections are done |
+| Weekly box scores (2 past seasons + this one) | Sleeper | Every 10 minutes while games are on, hourly otherwise during a game week; a finished week is locked in 4 days after its last game, once stat corrections are done |
 | Projections for every remaining week | Sleeper | This week and next: hourly. Later weeks: daily |
 | Players, teams, injuries, depth charts | Sleeper | Every 12 hours |
 | Dynasty and redraft trade values (1QB and Superflex) | FantasyCalc | Every 6 hours, with a daily snapshot saved for value history |
@@ -88,12 +90,46 @@ To keep the database fresh even when the app is closed, schedule the headless up
 - **Portfolio**: your exposure to every player across all your leagues.
 - **SQL Console**: query the raw database directly, with example queries and CSV export.
 
+## Huddle Leagues: host your own league
+
+Huddle can run a whole fantasy league, modeled on how Sleeper works, with the stats tools built in.
+
+- **Accounts.** Each person makes an account (username and password) on the Huddle Leagues page. The first account is Huddle's admin and has to be created on the computer running Huddle; once accounts exist, only the admin can update data, quit Huddle or use the SQL Console. Nothing else on the site needs an account.
+- **Create a league.** Pick the number of teams (an even number up to 16), scoring (PPR, Half PPR, Standard, or tweak any scoring value), roster (standard, 3 WR, Superflex, no K/DEF, or your own slot counts), playoff teams, and rolling or FAAB waivers. You get an invite code to share. Open seats are filled by computer-managed teams when the draft starts.
+- **Two ways to play.**
+  - **Live**: this NFL season, from the next week that hasn't kicked off. Lineups lock at each game's kickoff, scores update every 10 minutes during games, waivers run Wednesday mornings, and each week is final once its games are done.
+  - **Replay**: play a past season (2024, 2025, ...) with friends at your own pace. The commissioner presses **Play week N** to score the next week. Projections, rankings and available players only use what was known before that week, so nobody can peek at the results.
+- **Draft.** Snake draft with a live board, best-available list ranked by value over replacement, autopick, and computer teams that draft for need.
+- **Your team.** Set your lineup slot by slot or press **Optimize** to start the best lineup by Huddle's Start/Sit model (expected points, range, boom/bust, weather and injury adjustments). Move injured players to IR and drop players.
+- **Players.** Every player in the league with his status (free agent, on waivers, rostered), points per game, last-3 average, rest-of-season projection and matchup. Add free agents, put in waiver claims (with FAAB bids), or jump to a trade for a rostered player. Player pages show which of your Huddle leagues he's in and whether he's available.
+- **Trades.** Build an offer and Huddle shows a fairness verdict before you send it. Computer teams accept or reject on value; people accept or reject from their Trades tab. There's a trade deadline.
+- **Matchups, standings and playoffs.** Weekly head-to-head matchups with projections, standings with points for/against, a playoff bracket (top seeds get byes when there are 6 playoff teams; matchups are reseeded each round) and a league activity log.
+- **The rest of Huddle works with your league too.** Huddle leagues appear in the scoring menu (every stat on the site re-scored with your league's settings), in Start/Sit's "My team" mode, in the Waiver Wire's available-players view, and in My Leagues' power rankings.
+- **Commissioner tools.** Rename the league or teams, change the trade deadline and scoring, hand a team to the computer, make a new invite code, run waivers, or delete the league.
+- **Sleeper-style API.** Hosted leagues are also served in Sleeper's API format under `/api/v1/` (for example `/api/v1/league/<id>/rosters` and `/api/v1/league/<id>/matchups/<week>`) for anyone who wants to build their own tools on top. You have to be signed in and in the league.
+
+### Letting league mates in
+
+Your league lives on the computer running Huddle, so league mates need to reach it, and that computer needs to stay on (with Huddle running) during the season.
+
+- **Same Wi-Fi or home network:** start Huddle so other devices can connect, and it prints the address to share:
+
+  ```bash
+  python3 huddle.py --host 0.0.0.0
+  ```
+
+  On Windows, open a Command Prompt in the Huddle folder and run `"Start Huddle.bat" --host 0.0.0.0`. If Windows asks whether to allow Python through the firewall, allow it on private networks.
+- **Over the internet:** use a free private network or tunnel such as Tailscale or Cloudflare Tunnel, which gives league mates a link to your computer without opening ports on your router.
+
+Each person then creates their own account and enters the invite code.
+
 **Scoring:** the menu in the top bar switches every number on the site between PPR, Half PPR and Standard. Once you connect Sleeper, your leagues appear there too, and Huddle re-scores every box score with that league's exact settings (TE premium, 6-point passing TDs, bonuses, and so on).
 
 ## Options
 
 ```text
 python3 huddle.py --port 9000        use a different port
+python3 huddle.py --host 0.0.0.0     let other devices on your network connect (for hosted leagues)
 python3 huddle.py --every 1          auto-update every hour
 python3 huddle.py --history 4        keep 4 past seasons of stats
 python3 huddle.py --no-browser       don't open a browser tab
@@ -106,7 +142,7 @@ python3 huddle.py update --full      re-download everything once and exit
 - `data/huddle.db`: the SQLite database. Open it with any SQLite tool, or use the SQL Console. Delete it to start fresh.
 - `data/huddle.log`: what Huddle did while running in the background, useful if something goes wrong.
 - `Start Huddle.bat` and `start-mac-linux.sh`: the launchers.
-- `core/`: the Python backend (`updater.py` syncs data, `queries.py` powers each page, `server.py` serves the app).
+- `core/`: the Python backend (`updater.py` syncs data, `queries.py` powers each page, `server.py` serves the app, `hosted.py` runs Huddle Leagues, `accounts.py` handles sign-in).
 - `web/`: the browser app (plain HTML, CSS and JavaScript, no build step).
 
 ## Data sources
@@ -116,4 +152,4 @@ python3 huddle.py update --full      re-download everything once and exit
 - **Open-Meteo**: free hourly weather forecasts at each outdoor stadium for kickoff.
 - **nflverse** (open NFL data, CC BY 4.0): play-by-play with the nflfastR expected-points model, Pro-Football-Reference advanced stats and NFL Next Gen Stats. RBSDM.com and NFL Savant are built on this same play-by-play, so EPA and success rates line up with those sites. Pro-Football-Reference blocks automated downloads, so Huddle uses nflverse's weekly copy of PFR's advanced stats instead of PFR directly. SumerSports' terms don't allow automated access, so Huddle computes its own team tiers from the same play-by-play instead.
 
-Huddle only reads public data and never posts anything to your leagues.
+Huddle only reads public data and never posts anything to your Sleeper leagues. Huddle Leagues, accounts and passwords (stored salted and hashed) stay in `data/huddle.db` on your computer.

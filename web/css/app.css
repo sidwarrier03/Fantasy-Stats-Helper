@@ -372,3 +372,11 @@ details.how > summary { cursor: pointer; list-style: none; }
 details.how > summary::-webkit-details-marker { display: none; }
 details.how > summary::before { content: "▸ "; color: var(--accent); }
 details.how[open] > summary::before { content: "▾ "; }
+/* Huddle-hosted leagues */
+.tabs a.tab { padding: 9px 14px; color: var(--muted); font-weight: 500; border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
+.tabs a.tab:hover { color: var(--text); }
+.tabs a.tab.on { color: var(--accent); border-bottom-color: var(--accent); }
+label.field { display: grid; gap: 4px; font-size: 12.5px; color: var(--muted); font-weight: 500; }
+label.field input, label.field select { color: var(--text); font-size: 14px; }
+table.board td { min-width: 104px; font-size: 12px; vertical-align: top; }
+table.board td.board-now { background: var(--accent-soft); }

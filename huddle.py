@@ -100,6 +100,17 @@ def ensure_windows_shortcut():
         print(f"Couldn't create the desktop icon: {e}")
 
 
+def _lan_ip():
+    """This computer's address on the local network (no traffic is sent)."""
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            sk.connect(("10.255.255.255", 1))
+            return sk.getsockname()[0]
+    except OSError:
+        return "<this computer's IP address>"
+
+
 def main():
     ap = argparse.ArgumentParser(description="Huddle fantasy football database")
     ap.add_argument("command", nargs="?", default="serve", choices=["serve", "update"])
@@ -157,6 +168,8 @@ def main():
     app.httpd = httpd
     scheduler.start()
     print(f"Huddle is running at {url}  (auto-updates every {args.every:g}h)")
+    if args.host == "0.0.0.0":
+        print(f"League mates on your network can open http://{_lan_ip()}:{args.port}")
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     try:

@@ -27,7 +27,7 @@ export async function api(path, params = {}, body) {
   const all = { scoring: settings.scoring, fmt: settings.fmt, qb: settings.qb, ...params };
   for (const [k, v] of Object.entries(all)) if (v !== undefined && v !== null && v !== "") q.set(k, v);
   const res = await fetch(`/api/${path}?${q}`, body
-    ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+    ? { method: "POST", headers: { "Content-Type": "application/json", "X-Huddle": "1" }, body: JSON.stringify(body) } : {});
   const data = await res.json().catch(() => ({ error: `The server returned ${res.status}.` }));
   if (!res.ok || data.error) throw new Error(data.error || `Request failed (${res.status}).`);
   return data;
@@ -277,3 +277,20 @@ export const matchupPill = (rank, total = 32) => {
   const cls = rank <= 8 ? "good" : rank > total - 8 ? "bad" : "";
   return `<span class="pill ${cls}" title="Rank by fantasy points allowed to this position (1 = most allowed)">${ordinal(rank)}</span>`;
 };
+
+// ---------------------------------------------------------------- accounts and Huddle-hosted leagues
+export const auth = { me: null, accounts: false, leagues: [] };
+export async function loadMe() {
+  try {
+    const d = await api("me");
+    Object.assign(auth, { me: d.user, accounts: d.accounts, leagues: d.leagues || [] });
+  } catch { Object.assign(auth, { me: null, leagues: [] }); }
+  window.dispatchEvent(new Event("huddle:auth"));
+  return auth;
+}
+/** Sleeper leagues plus the Huddle-hosted leagues you have a team in (live, in-season ones for the weekly tools). */
+export function allLeagues({ liveOnly = true } = {}) {
+  const hosted = auth.leagues.filter((l) => l.roster_id && (!liveOnly || (l.mode === "live" && l.status === "in_season")))
+    .map((l) => ({ id: l.id, name: `${l.name} (Huddle)`, type: l.type, sf: l.sf, hosted: true }));
+  return [...settings.leagues, ...hosted];
+}

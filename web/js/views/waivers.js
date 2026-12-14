@@ -3,7 +3,7 @@ import * as L from "../lib.js";
 const st = { league: "", tab: "add", pos: "ALL" };
 
 export async function render(root) {
-  const leagues = L.settings.leagues;
+  const leagues = L.allLeagues();  // Sleeper leagues + your live Huddle-hosted leagues
   if (st.league && !leagues.some((l) => l.id === st.league)) st.league = "";
   const d = await L.api("waivers", { league: st.league });
   if (!st.league && st.tab === "avail") st.tab = "add";

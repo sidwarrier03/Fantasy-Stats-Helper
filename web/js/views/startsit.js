@@ -11,7 +11,8 @@ const STRATEGY_NOTE = {
 let modelInfo = null;
 
 export async function render(root) {
-  const connected = L.settings.leagues.length > 0;
+  if (!L.auth.me && L.auth.accounts === false) await L.loadMe();
+  const connected = L.allLeagues().length > 0;
   st.mode ??= connected ? "team" : "compare";
   root.innerHTML = `
     ${L.pageHead("Start / Sit", st.mode === "team"
@@ -80,7 +81,7 @@ function playerBlock(p) {
 
 // ------------------------------------------------------------------ my Sleeper team
 async function renderTeam(body, root) {
-  const leagues = L.settings.leagues;
+  const leagues = L.allLeagues();  // Sleeper leagues + your live Huddle-hosted leagues
   if (!leagues.length) {
     body.innerHTML = `<section class="card empty">
       <h2>Import your team from Sleeper</h2>
@@ -106,7 +107,9 @@ async function renderTeam(body, root) {
   }
 
   if (!leagues.some((l) => l.id === st.league)) st.league = L.settings.ssLeague && leagues.some((l) => l.id === L.settings.ssLeague) ? L.settings.ssLeague : leagues[0].id;
-  const d = await L.api("startsit/team", { league: st.league, roster: st.roster || "", owner: L.settings.userId || "", username: L.settings.username || "", strategy: st.strategy, scoring: "", fmt: "", qb: "" });
+  const hostedLeague = leagues.find((l) => l.id === st.league)?.hosted;
+  const owner = hostedLeague ? L.auth.me?.user_id : L.settings.userId;
+  const d = await L.api("startsit/team", { league: st.league, roster: st.roster || "", owner: owner || "", username: hostedLeague ? "" : (L.settings.username || ""), strategy: st.strategy, scoring: "", fmt: "", qb: "" });
   const P = Object.fromEntries(d.players.map((p) => [p.id, p]));
   const recIds = new Set(d.rows.map((r) => r.rec).filter(Boolean));
   const gain = d.totals.rec_score - d.totals.cur_score;

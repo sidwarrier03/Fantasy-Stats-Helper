@@ -1,5 +1,6 @@
 """HTTP server: JSON API under /api/*, static UI from web/."""
 import gzip
+import ipaddress
 import json
 import mimetypes
 import os
@@ -8,7 +9,17 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import db, queries as q
+from . import accounts, db, hosted_api, queries as q
+
+COOKIE = "huddle_session"
+
+
+def _is_loopback(addr):
+    try:
+        ip = ipaddress.ip_address(str(addr).split("%")[0])
+    except ValueError:
+        return False
+    return ip.is_loopback or bool(getattr(ip, "ipv4_mapped", None) and ip.ipv4_mapped.is_loopback)
 
 WEB = os.path.join(db.ROOT, "web")
 
@@ -27,12 +38,37 @@ class App:
             c = self.local.conn = db.connect(self.db_path)
         return c
 
-    def route(self, method, path, params, body):
+    def route(self, method, path, params, body, user=None, token=None, local=True):
+        """Returns a payload, or (payload, extra_headers). `local` is True when the request comes from this computer."""
         conn = self.conn()
         g = lambda k, d=None: params.get(k, [d])[0]
         scoring = g("scoring", "ppr")
         fmt = g("fmt", "dynasty")
         qb = g("qb", "1")
+
+        # Accounts (needed for Huddle-hosted leagues).
+        if path == "/api/auth/signup" and method == "POST":
+            if not local and not accounts.any_users(conn):
+                raise PermissionError("Create the first account (Huddle's admin) on the computer running Huddle, then sign up here.")
+            accounts.signup(conn, body.get("username"), body.get("password"), body.get("display_name"))
+            path = "/api/auth/login"
+        if path == "/api/auth/login" and method == "POST":
+            tok, u = accounts.login(conn, body.get("username"), body.get("password"))
+            return {"user": accounts.public(u)}, {"Set-Cookie": f"{COOKIE}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={accounts.SESSION_DAYS * 86400}"}
+        if path == "/api/auth/logout" and method == "POST":
+            accounts.logout(conn, token)
+            return {"ok": True}, {"Set-Cookie": f"{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"}
+        if path == "/api/me" or path.startswith("/api/hl/") or path.startswith("/api/v1/"):
+            return hosted_api.route(conn, method, path, g, body, user)
+
+        # Once anyone has an account, only the admin (the first account) can update, quit or query the database.
+        # Before any accounts exist, only this computer can (Huddle may be shared on the network for a league).
+        if path in ("/api/update", "/api/quit", "/api/sql"):
+            if accounts.any_users(conn):
+                if not (user and user["is_admin"]):
+                    raise PermissionError("Only Huddle's admin account (the first one created) can do that. Sign in as the admin.")
+            elif not local:
+                raise PermissionError("Only the computer running Huddle can do that.")
 
         if path == "/api/status":
             return q.status(conn, self.updater.status)
@@ -105,7 +141,7 @@ def make_handler(app):
         def log_message(self, fmt, *args):  # quiet access log
             pass
 
-        def _send(self, code, payload, ctype="application/json; charset=utf-8", cache=False):
+        def _send(self, code, payload, ctype="application/json; charset=utf-8", cache=False, headers=None):
             data = payload if isinstance(payload, bytes) else json.dumps(payload, separators=(",", ":")).encode()
             gz = "gzip" in (self.headers.get("Accept-Encoding") or "") and len(data) > 1400
             if gz:
@@ -116,6 +152,8 @@ def make_handler(app):
             self.send_header("Cache-Control", "max-age=300" if cache else "no-store")
             if gz:
                 self.send_header("Content-Encoding", "gzip")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
 
@@ -124,13 +162,32 @@ def make_handler(app):
             if url.path.startswith("/api/"):
                 body = None
                 if method == "POST":
+                    # Every change must come from Huddle's own pages: they send this header, and a form
+                    # on another website can't, which blocks cross-site request forgery.
+                    if self.headers.get("X-Huddle") != "1":
+                        self._send(403, {"error": "Missing X-Huddle header."})
+                        return
                     n = int(self.headers.get("Content-Length") or 0)
                     body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                token = None
+                for part in (self.headers.get("Cookie") or "").split(";"):
+                    k, _, v = part.strip().partition("=")
+                    if k == COOKIE:
+                        token = v
                 try:
-                    res = app.route(method, url.path, urllib.parse.parse_qs(url.query), body)
-                    self._send(200, res)
+                    user = accounts.user_for_token(app.conn(), token) if token else None
+                    local = _is_loopback(self.client_address[0])
+                    res = app.route(method, url.path, urllib.parse.parse_qs(url.query), body, user, token, local)
+                    if isinstance(res, tuple):
+                        self._send(200, res[0], headers=res[1])
+                    else:
+                        self._send(200, res)
                 except FileNotFoundError:
                     self._send(404, {"error": "Unknown endpoint"})
+                except hosted_api.AuthError as e:
+                    self._send(401, {"error": str(e)})
+                except PermissionError as e:
+                    self._send(403, {"error": str(e)})
                 except LookupError as e:
                     self._send(404, {"error": str(e)})
                 except ValueError as e:

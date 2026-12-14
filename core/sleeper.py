@@ -3,6 +3,7 @@ import json
 import time
 import urllib.parse
 
+from . import hosted
 from .net import get_json
 
 BASE = "https://api.sleeper.app/v1"
@@ -32,21 +33,35 @@ def leagues(conn, user_id, season):
     return cached(conn, f"/user/{user_id}/leagues/nfl/{season}", 3600) or []
 
 
+# Huddle-hosted leagues (ids starting "hl") are served from the local database in the same shapes.
 def league(conn, league_id):
+    if hosted.is_hosted(league_id):
+        return hosted.get_league(conn, league_id)
     return cached(conn, f"/league/{league_id}", 3600)
 
 
 def rosters(conn, league_id):
+    if hosted.is_hosted(league_id):
+        lg = hosted.get_league(conn, league_id)
+        return hosted.rosters_view(conn, lg) if lg else []
     return cached(conn, f"/league/{league_id}/rosters", 600) or []
 
 
 def users(conn, league_id):
+    if hosted.is_hosted(league_id):
+        lg = hosted.get_league(conn, league_id)
+        return hosted.users_view(conn, lg) if lg else []
     return cached(conn, f"/league/{league_id}/users", 3600) or []
 
 
 def matchups(conn, league_id, week):
+    if hosted.is_hosted(league_id):
+        lg = hosted.get_league(conn, league_id)
+        return hosted.matchups(conn, lg, int(week)) if lg else []
     return cached(conn, f"/league/{league_id}/matchups/{week}", 300) or []
 
 
 def traded_picks(conn, league_id):
+    if hosted.is_hosted(league_id):
+        return []
     return cached(conn, f"/league/{league_id}/traded_picks", 3600) or []

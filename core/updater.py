@@ -195,7 +195,8 @@ class Updater:
                 key = f"stats:{s}:{w}"
                 if db.meta_get(conn, key + ":final"):
                     continue
-                if not settled and not self._due(conn, key, EVERY["stats_live"], force):
+                every = LIVE_EVERY if games_live(conn) else EVERY["stats_live"]
+                if not settled and not self._due(conn, key, every, force):
                     continue
                 self._note(f"Stats {s} week {w}")
                 rows = get_json(f"{SLEEPER}/stats/nfl/{s}/{w}?season_type=regular&{POS_QUERY}", timeout=90) or []
@@ -307,6 +308,21 @@ class Updater:
         self._done(conn, "trending")
 
 
+LIVE_EVERY = 600  # seconds between stat refreshes while NFL games are being played
+
+
+def games_live(conn):
+    """True while any game of the current NFL week is in progress (kickoff to about 4 hours after)."""
+    from . import hosted
+    st = db.meta_get(conn, "nfl_state", {}) or {}
+    try:
+        season, week = int(st.get("season")), int(st.get("week"))
+    except (TypeError, ValueError):
+        return False
+    now = time.time()
+    return any(k <= now <= k + 4.5 * HOUR for k in hosted.kickoffs(conn, season, week).values())
+
+
 class Scheduler(threading.Thread):
     """Runs the updater on start-up and then every `interval_hours`."""
 
@@ -325,6 +341,14 @@ class Scheduler(threading.Thread):
         while True:
             force, self.force_next = self.force_next, False
             self.updater.run(force=force)
-            self.updater.status["next_run"] = time.time() + self.interval
-            self.wake.wait(self.interval)
+            wait = self.interval
+            try:  # refresh much more often while games are on, for live scoring
+                c = db.connect(self.updater.db_path)
+                if games_live(c):
+                    wait = min(wait, LIVE_EVERY)
+                c.close()
+            except Exception:
+                pass
+            self.updater.status["next_run"] = time.time() + wait
+            self.wake.wait(wait)
             self.wake.clear()
