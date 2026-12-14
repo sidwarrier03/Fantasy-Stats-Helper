@@ -86,7 +86,8 @@ function renderHome(body, { lid, home, lg }) {
     const [a, b] = m.teams;
     if (!b) return "";
     const show = (x) => (home.points_visible ? L.n(x.points) : "–");
-    return `<a class="li clickable" href="#hl/${lid}/matchup/${home.shown_week}/${a.roster_id}" style="display:grid;grid-template-columns:1fr auto auto auto 1fr;gap:10px;align-items:center">
+    return `<a class="li clickable" href="#hl/${lid}/matchup/${home.shown_week}/${a.roster_id}" style="display:grid;grid-template-columns:1fr auto auto auto 1fr;gap:4px 10px;align-items:center">
+      ${m.tournament ? `<span class="small" style="grid-column:1/-1;text-align:center;color:var(--accent)">🏆 ${L.esc(lg.tournament?.name || "Tournament")} · ${L.esc(m.tournament)}</span>` : ""}
       <span style="text-align:right">${L.esc(a.team_name)}</span><b class="num">${show(a)}</b><span class="muted small">vs</span><b class="num">${show(b)}</b><span>${L.esc(b.team_name)}</span></a>`;
   }).join("");
   const bracket = home.bracket ? home.bracket.rounds.map((r, i) => `<div><div class="eyebrow">${i === home.bracket.rounds.length - 1 && r.games.length === 1 ? "Championship" : `Round ${i + 1}`} · week ${r.week}</div>
@@ -165,27 +166,29 @@ async function renderTournament(body, ctx) {
         <label class="field">First week <select id="t-start">${weeks.filter((w) => w >= d.earliest).map((w) => `<option ${w === (cur?.start_week) ? "selected" : ""}>${w}</option>`).join("")}</select></label>
       </div>
       <div class="grid g3" style="gap:12px">
-        <label class="field">Group stage weeks <select id="t-gw">${[1, 2, 3, 4, 5].map((n) => `<option ${n === plan.group_weeks ? "selected" : ""}>${n}</option>`).join("")}</select></label>
         <label class="field">Seeding <select id="t-seed"><option value="standings" ${plan.seeding === "standings" ? "selected" : ""}>By standings going in</option><option value="random" ${plan.seeding === "random" ? "selected" : ""}>Random</option></select></label>
         <label class="field">Prize: extra pick at the end of round <select id="t-prize">${[1, 2, 3, 4].map((n) => `<option ${n === plan.prize_round ? "selected" : ""}>${n}</option>`).join("")}</select></label>
       </div>
       <p class="small muted" style="margin:0" id="t-len"></p>
-      <p class="small muted" style="margin:0">Runs alongside the regular season with the same lineups: each week the higher score advances (ties go to the better seed). In a group stage you play everyone in your group each week; group winners, plus the best runners-up if needed, make a short knockout. It has to finish before the playoffs.</p>
+      <p class="small muted" style="margin:0">Tournament games are regular-season games: those weeks, your matchup is your tournament opponent and the result counts in the standings. The higher score advances (a tie goes to the better seed). Teams with a bye or already knocked out play each other as usual. In a group stage everyone plays each team in their group once; group winners, plus the best runners-up if needed, make a short knockout. It has to finish before the playoffs.</p>
       <div class="toolbar"><button class="btn primary" type="submit">${cur ? "Save tournament" : "Set up tournament"}</button>${cur ? `<button type="button" class="btn ghost" id="t-cancel" style="color:var(--bad)">Cancel tournament</button>` : ""}</div>
       <div id="t-msg"></div></form>`;
   };
   if (!t) {
     body.innerHTML = `<section class="card"><h2>In-season tournament</h2>
-      <p style="max-width:80ch">A side competition during the regular season, like the NBA Cup. Everyone's in; your weekly score is your entry. The winner earns ${prizeText(d.prize_default)}.</p>
+      <p style="max-width:80ch">A tournament inside the regular season, like the NBA Cup. Everyone's in, and tournament games count in the standings. The winner earns ${prizeText(d.prize_default)}.</p>
       ${d.commissioner ? setupForm(null) : `<p class="muted">The commissioner hasn't set one up this season.</p>`}</section>
       ${bonusList(d, nm)}`;
     wire(body, d, lid, ctx);
     return;
   }
-  const groups = t.groups_table?.length ? `<section class="card"><div class="card-head"><h2>Group stage</h2><span class="sub">All-play inside each group: one win for every groupmate you outscore. ${t.groups_table.length === 1 ? "The top two meet in the final" : t.groups_table.length === 4 ? "Group winners make the semifinals" : "Group winners and the best runners-up make the semifinals"}${t.live && t.status === "groups" ? " · <span class=\"pill live\">Live</span>" : ""}</span></div>
+  const groups = t.groups_table?.length ? `<section class="card"><div class="card-head"><h2>Group stage</h2><span class="sub">Everyone plays each groupmate once; these games count in the standings. ${t.groups_table.length === 1 ? "The top two meet in the final" : t.groups_table.length === 4 ? "Group winners make the semifinals" : "Group winners and the best runners-up make the semifinals"}${t.live && t.status === "groups" ? " · <span class=\"pill live\">Live</span>" : ""}</span></div>
     <div class="grid g${Math.min(4, t.groups_table.length)}">${t.groups_table.map((g, i) => `<div><div class="eyebrow">Group ${"ABCDEFGH"[i]}</div>
-      <table class="data"><thead><tr><th>Team</th><th class="n">W-L</th><th class="n">Pts</th></tr></thead><tbody>${g.map((r, j) => `<tr class="${r.roster_id === d.me ? "mine" : ""}"><td>${j === 0 ? "<b>" : ""}${nm(r.roster_id)}${j === 0 ? "</b>" : ""}</td><td class="n">${r.wins}-${r.losses}${r.ties ? `-${r.ties}` : ""}</td><td class="n">${L.n(r.pf)}</td></tr>`).join("")}</tbody></table></div>`).join("")}</div></section>` : "";
-  const rounds = t.rounds.length ? `<section class="card"><div class="card-head"><h2>Knockout</h2><span class="sub">Higher score that week advances</span></div>
+      <table class="data"><thead><tr><th>Team</th><th class="n">W-L</th><th class="n">Pts</th></tr></thead><tbody>${g.map((r, j) => `<tr class="${r.roster_id === d.me ? "mine" : ""}"><td>${j === 0 ? "<b>" : ""}${nm(r.roster_id)}${j === 0 ? "</b>" : ""}</td><td class="n">${r.wins}-${r.losses}${r.ties ? `-${r.ties}` : ""}</td><td class="n">${L.n(r.pf)}</td></tr>`).join("")}</tbody></table>
+      <div class="list" style="margin-top:8px">${t.group_games.filter((x) => x.group === i).map((x) => `<div class="li small" style="display:grid;grid-template-columns:auto 1fr auto 1fr;gap:6px;align-items:center">
+        <span class="muted">Wk ${x.week}</span>${x.teams.map((rid, k) => { const won = x.points && !x.live && x.points[k] > x.points[1 - k];
+          return `<span class="${rid === d.me ? "mine" : ""}" style="${k ? "text-align:right" : ""}">${won ? "<b>" : ""}${nm(rid)}${x.points ? ` <span class="num">${L.n(x.points[k])}</span>` : ""}${won ? "</b>" : ""}</span>`; }).join(`<span class="muted">${x.live ? `<span class="pill live">Live</span>` : "vs"}</span>`)}</div>`).join("")}</div></div>`).join("")}</div></section>` : "";
+  const rounds = t.rounds.length ? `<section class="card"><div class="card-head"><h2>Knockout</h2><span class="sub">Higher score that week advances · these are regular-season games too</span></div>
     <div class="grid g${Math.min(4, t.rounds.length)}">${t.rounds.map((r) => `<div><div class="eyebrow">${L.esc(r.label)} · week ${r.week}${r.games.some((g) => g.live) ? ` <span class="pill live">Live</span>` : ""}</div>
       ${r.byes.length ? `<div class="small muted">Byes: ${r.byes.map(nm).join(", ")}</div>` : ""}
       ${r.games.map((g) => `<div class="li small" style="display:grid;grid-template-columns:1fr auto;gap:2px 8px">${g.teams.map((x, j) => `<span class="${g.winner === x ? "up" : ""} ${x === d.me ? "mine" : ""}">${g.winner === x ? "<b>" : ""}${nm(x)}${g.winner === x ? "</b>" : ""}</span><b class="num">${g.points && g.points[j] != null ? L.n(g.points[j]) : ""}</b>`).join("")}</div>`).join("")}</div>`).join("")}</div></section>` : "";
@@ -212,9 +215,8 @@ function wire(body, d, lid, ctx) {
   const f = body.querySelector("#tf");
   if (f) {
     const len = () => {
-      const fmt = f.querySelector("#t-format").value, gw = +f.querySelector("#t-gw").value, start = +f.querySelector("#t-start").value;
-      const n = d.length[fmt] + (fmt === "groups" ? gw : 0), last = start + n - 1, reg = d.reg_weeks[d.reg_weeks.length - 1];
-      f.querySelector("#t-gw").closest("label").style.opacity = fmt === "groups" ? 1 : 0.45;
+      const fmt = f.querySelector("#t-format").value, start = +f.querySelector("#t-start").value;
+      const n = d.length[fmt], last = start + n - 1, reg = d.reg_weeks[d.reg_weeks.length - 1];
       f.querySelector("#t-len").innerHTML = `${n} weeks: week ${start} to week ${last}.${last > reg ? ` <span class="down">Too long: it has to end by week ${reg}, the last regular-season week.</span>` : ""}`;
     };
     f.addEventListener("change", len);
@@ -224,7 +226,7 @@ function wire(body, d, lid, ctx) {
     e.preventDefault();
     try {
       await L.api("hl/tournament", {}, { id: lid, name: f.querySelector("#t-name").value, format: f.querySelector("#t-format").value,
-        start_week: +f.querySelector("#t-start").value, group_weeks: +f.querySelector("#t-gw").value,
+        start_week: +f.querySelector("#t-start").value,
         seeding: f.querySelector("#t-seed").value, prize_round: +f.querySelector("#t-prize").value });
       L.toast("Tournament saved");
       ctx.rerender();
@@ -253,7 +255,7 @@ async function renderMatchup(body, ctx, extra) {
   body.innerHTML = `
     <section class="card"><div class="toolbar" style="margin-bottom:12px">
       <label class="check">Week <select id="m-week">${d.weeks.map((w) => `<option ${w === d.week ? "selected" : ""}>${w}</option>`).join("")}</select></label>
-      ${d.playoff ? `<span class="pill accent">Playoffs</span>` : ""}${d.final ? `<span class="pill">Final</span>` : lg.mode === "live" ? `<span class="pill live">Live</span>` : `<span class="pill">Not played yet</span>`}
+      ${d.playoff ? `<span class="pill accent">Playoffs</span>` : ""}${d.tournament ? `<span class="pill accent" title="Counts in the standings and in the tournament">🏆 ${L.esc(d.tournament.name)} · ${L.esc(d.tournament.stage)}</span>` : ""}${d.final ? `<span class="pill">Final</span>` : lg.mode === "live" ? `<span class="pill live">Live</span>` : `<span class="pill">Not played yet</span>`}
       <span class="grow"></span><span class="small muted">Grey numbers are projections; bold numbers are points scored.</span></div>
       <div style="display:grid;grid-template-columns:1fr auto 1fr;gap:16px;align-items:end">${side(a)}<span class="muted">vs</span>${b ? side(b) : "<div class='muted'>Bye week</div>"}</div></section>
     <section class="card"><div class="table-wrap"><table class="data ss-table"><thead><tr><th>${L.esc(a.team_name)}</th><th class="n">Pts</th><th class="n" style="text-align:center">Slot</th><th class="n">Pts</th><th>${b ? L.esc(b.team_name) : ""}</th></tr></thead>

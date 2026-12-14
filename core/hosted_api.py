@@ -118,12 +118,14 @@ def league_home(conn, lg, user):
             pairs.setdefault(m["matchup_id"], []).append({"roster_id": m["roster_id"], "team_name": names[m["roster_id"]],
                                                          "points": m["points"], "projected": m.get("projected")})
     bracket = lg["huddle"].get("bracket")
+    tgames = tournament.week_games(lg, show)
     d = H.get_draft(conn, lg)
     clock = H.on_the_clock(conn, lg, d) if d else None
     out = {"league": _summary(lg), "week": week, "shown_week": show, "commissioner": H.is_commish(lg, user),
            "invite_code": lg["huddle"]["invite_code"],
            "me": {"roster_id": me["roster_id"], "team_name": H.team_name(me)} if me else None,
-           "teams": teams, "matchups": [{"matchup_id": k, "teams": v} for k, v in sorted(pairs.items())],
+           "teams": teams, "matchups": [{"matchup_id": k, "teams": v, "tournament": tgames.get(frozenset(x["roster_id"] for x in v))}
+                                        for k, v in sorted(pairs.items())],
            "points_visible": bool(H.week_points(conn, lg, show)) or lg["huddle"]["mode"] == "live",
            "bracket": bracket, "names": names, "champion": names.get(lg["huddle"].get("champion")),
            "recent": _txns_view(conn, lg, [t for t in H.transactions(conn, lg["league_id"], limit=40)
@@ -226,7 +228,10 @@ def matchup_view(conn, lg, user, week=None, rid=None):
     ids = [x for x, m in sched.items() if m == mid] if mid else [rid]
     ids.sort(key=lambda x: (x != rid, x))
     sides = [team_view(conn, lg, user, x, week) for x in ids]
+    tg = tournament.get(lg)
+    stage = tournament.week_games(lg, week).get(frozenset(ids))
     return {"week": week, "league": _summary(lg), "sides": sides, "playoff": week in H.playoff_weeks(lg),
+            "tournament": stage and {"name": tg["name"], "stage": stage},
             "final": H.week_final(conn, lg, week), "weeks": H.reg_weeks(lg) + H.playoff_weeks(lg)}
 
 

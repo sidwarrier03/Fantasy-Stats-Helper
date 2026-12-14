@@ -1,23 +1,26 @@
 """In-season tournament for Huddle-hosted leagues.
 
-A side competition that runs during the regular season using the same weekly lineups. The winner
-earns a bonus pick at the end of a round of next season's draft (by default round 2: the "2.11"
-in a 10-team league).
+Runs inside the regular season, like the NBA Cup: a tournament game IS that week's regular-season
+game, so it counts in the standings. Teams that aren't playing a tournament game that week (byes,
+knocked out) keep their scheduled opponent when they can; teams whose scheduled opponent is in a
+tournament game play each other. The winner earns a bonus pick at the end of a round of next
+season's draft (by default round 2: the "2.11" in a 10-team league).
 
 Formats
   knockout  every team in a single-elimination bracket, one round per week (top seeds get byes
             when the field isn't a power of two). Higher score that week advances.
-  groups    a group stage first: each week you play everyone in your group at once (all-play), for
-            a few weeks. Group winners, plus the best runners-up when needed, go to a short knockout.
+  groups    a group stage first: everyone plays each team in their group once, head to head.
+            Group winners, plus the best runners-up when needed, go to a short knockout.
 
-Ties in a knockout game go to the better seed.
+Ties in a knockout game go to the better seed (and count as a tie in the standings).
 """
 import random
 import time
 
 from . import hosted as H
 
-DEFAULT = {"name": "In-season tournament", "format": "knockout", "group_weeks": 3, "seeding": "standings", "prize_round": 2}
+DEFAULT = {"name": "In-season tournament", "format": "knockout", "seeding": "standings", "prize_round": 2}
+GROUP_NAMES = "ABCDEFGH"
 
 
 def get(lg):
@@ -38,12 +41,27 @@ def _group_count(n):
     return max(1, round(n / 4))
 
 
+def _group_sizes(n):
+    g = _group_count(n)
+    return [n // g + (1 if i < n % g else 0) for i in range(g)]
+
+
+def _rr_weeks(size):
+    """Weeks a group needs so everyone plays everyone once (odd groups: one team sits out each week)."""
+    return size - 1 if size % 2 == 0 else size
+
+
+def group_week_count(lg, t):
+    sizes = [len(g) for g in t["groups"]] if t.get("groups") else _group_sizes(_n(lg))
+    return max(_rr_weeks(x) for x in sizes)
+
+
 def weeks(lg, t):
     """The weeks the tournament uses, in order, with what happens in each."""
     out = []
     w = t["start_week"]
     if t["format"] == "groups":
-        for i in range(t["group_weeks"]):
+        for i in range(group_week_count(lg, t)):
             out.append({"week": w, "stage": "groups", "label": f"Group week {i + 1}"})
             w += 1
     size = _ko_size(lg, t)
@@ -64,7 +82,7 @@ def prize_label(lg, t):
 
 def fresh_copy(t):
     """The same tournament for next season (settings only)."""
-    return dict({k: t[k] for k in ("name", "format", "group_weeks", "seeding", "prize_round", "start_week") if k in t}, status="scheduled")
+    return dict({k: t[k] for k in ("name", "format", "seeding", "prize_round", "start_week") if k in t}, status="scheduled")
 
 
 # ---------------------------------------------------------------------- setup
@@ -78,6 +96,7 @@ def setup(conn, lg, user, p):
         if p.get("cancel"):
             if cur and cur.get("status") == "complete":
                 raise H.GameError("The tournament is already over.")
+            _restore_schedule(conn, lg, cur or {})
             lg["huddle"].pop("tournament", None)
             H._save_league(conn, lg)
             conn.commit()
@@ -96,7 +115,6 @@ def setup(conn, lg, user, p):
             raise H.GameError("Pick a knockout or a group-stage tournament.")
         if t["seeding"] not in ("standings", "random"):
             t["seeding"] = "standings"
-        t["group_weeks"] = max(1, min(6, int(p.get("group_weeks") or t["group_weeks"])))
         t["prize_round"] = max(1, min(10, int(p.get("prize_round") or t["prize_round"])))
         reg = H.reg_weeks(lg)
         done = lg["huddle"].get("finalized_week") or (lg["settings"]["start_week"] - 1)
@@ -144,19 +162,27 @@ def _seed(conn, lg, t):
             k = i % g if (i // g) % 2 == 0 else g - 1 - i % g
             groups[k].append(rid)
         t["groups"] = groups
-        t["group_scores"] = {}
+        gweeks = [w["week"] for w in weeks(lg, t) if w["stage"] == "groups"]
+        games = []
+        for gi, grp in enumerate(groups):  # round robin inside each group, one game a week
+            rr = H._round_robin(grp + ([None] if len(grp) % 2 else []))
+            for i, wk in enumerate(gweeks[:len(rr)]):
+                games += [{"week": wk, "group": gi, "teams": [a, b], "points": None} for a, b in rr[i] if a and b]
+        t["group_games"] = games
+        for wk in gweeks:
+            _apply_week(conn, lg, t, wk, [x["teams"] for x in games if x["week"] == wk])
     else:
-        _start_knockout(lg, t, rids)
+        _start_knockout(conn, lg, t, rids)
 
 
-def _start_knockout(lg, t, seeds):
+def _start_knockout(conn, lg, t, seeds):
     size = 2 ** H.playoff_rounds(len(seeds))
     t["bracket"] = {"seeds": seeds, "path": [seeds[i - 1] if i <= len(seeds) else None for i in H._bracket_positions(size)],
                     "rounds": []}
-    _schedule_round(lg, t)
+    _schedule_round(conn, lg, t)
 
 
-def _schedule_round(lg, t):
+def _schedule_round(conn, lg, t):
     br = t["bracket"]
     ko = [w for w in weeks(lg, t) if w["stage"] == "knockout"]
     spec = ko[len(br["rounds"])]
@@ -165,25 +191,83 @@ def _schedule_round(lg, t):
              for i in range(0, len(path), 2) if path[i] and path[i + 1]]
     byes = [path[i] or path[i + 1] for i in range(0, len(path), 2) if not (path[i] and path[i + 1]) and (path[i] or path[i + 1])]
     br["rounds"].append({"week": spec["week"], "label": spec["label"], "games": games, "byes": byes})
+    _apply_week(conn, lg, t, spec["week"], [g["teams"] for g in games])
+
+
+# ---------------------------------------------------------------------- the regular-season schedule
+def _apply_week(conn, lg, t, week, pairs):
+    """Make the tournament games that week's regular-season games. Everyone else keeps their scheduled
+    opponent when both are free; teams whose opponent is in a tournament game play each other."""
+    lid = lg["league_id"]
+    cur = {r["roster_id"]: r["matchup_id"] for r in conn.execute(
+        "SELECT roster_id, matchup_id FROM hl_schedule WHERE league_id=? AND week=?", (lid, week))}
+    t.setdefault("original_schedule", {}).setdefault(str(week), [[rid, mid] for rid, mid in sorted(cur.items())])
+    busy = {x for p in pairs for x in p}
+    games = [list(p) for p in pairs]
+    by_mid = {}
+    for rid, mid in sorted(cur.items()):
+        by_mid.setdefault(mid, []).append(rid)
+    orphans = []
+    for mid in sorted(by_mid):
+        free = [x for x in by_mid[mid] if x not in busy]
+        if len(free) == 2:
+            games.append(free)
+        else:
+            orphans += free
+    orphans += [r["roster_id"] for r in H.get_rosters(conn, lid) if r["roster_id"] not in cur and r["roster_id"] not in busy]
+    games += [[orphans[i], orphans[i + 1]] for i in range(0, len(orphans) - 1, 2)]  # an odd one out has a bye
+    conn.execute("DELETE FROM hl_schedule WHERE league_id=? AND week=?", (lid, week))
+    for mid, (a, b) in enumerate(games, start=1):
+        conn.executemany("INSERT INTO hl_schedule VALUES(?,?,?,?)", [(lid, week, a, mid), (lid, week, b, mid)])
+
+
+def _restore_schedule(conn, lg, t):
+    """Cancelled: weeks that haven't kicked off go back to their original matchups."""
+    first = earliest_start(conn, lg)
+    for wk, rows in (t.get("original_schedule") or {}).items():
+        if int(wk) < first:
+            continue
+        conn.execute("DELETE FROM hl_schedule WHERE league_id=? AND week=?", (lg["league_id"], int(wk)))
+        conn.executemany("INSERT INTO hl_schedule VALUES(?,?,?,?)", [(lg["league_id"], int(wk), rid, mid) for rid, mid in rows])
+
+
+def week_games(lg, week):
+    """{frozenset of the two roster ids: stage label} for the tournament games in a week."""
+    t = get(lg)
+    out = {}
+    if not t:
+        return out
+    for g in t.get("group_games") or []:
+        if g["week"] == week:
+            out[frozenset(g["teams"])] = f"Group {GROUP_NAMES[g['group']]}"
+    for r in (t.get("bracket") or {}).get("rounds", []):
+        if r["week"] == week:
+            for g in r["games"]:
+                out[frozenset(g["teams"])] = r["label"]
+    return out
 
 
 # ---------------------------------------------------------------------- results
-def group_table(t):
-    """Each group's standings so far: all-play wins and losses within the group, and points."""
+def _pct(r):
+    return (r["wins"] + 0.5 * r["ties"]) / r["games"] if r["games"] else 0.0
+
+
+def group_table(t, live=None, live_week=None):
+    """Each group's standings: head-to-head record against groupmates, and points (per game for ranking)."""
     out = []
-    for grp in t.get("groups") or []:
-        rows = {rid: {"roster_id": rid, "wins": 0, "losses": 0, "ties": 0, "pf": 0.0} for rid in grp}
-        for wk, sc in (t.get("group_scores") or {}).items():
-            for a in grp:
-                pa = sc.get(str(a), 0.0)
+    for gi, grp in enumerate(t.get("groups") or []):
+        rows = {rid: {"roster_id": rid, "wins": 0, "losses": 0, "ties": 0, "pf": 0.0, "games": 0} for rid in grp}
+        for g in t.get("group_games") or []:
+            if g["group"] != gi:
+                continue
+            pts = g["points"] or ([live.get(g["teams"][0], 0.0), live.get(g["teams"][1], 0.0)] if live and g["week"] == live_week else None)
+            if not pts:
+                continue
+            for (a, pa), (b, pb) in (((g["teams"][0], pts[0]), (g["teams"][1], pts[1])), ((g["teams"][1], pts[1]), (g["teams"][0], pts[0]))):
                 rows[a]["pf"] = round(rows[a]["pf"] + pa, 2)
-                for b in grp:
-                    if a == b:
-                        continue
-                    pb = sc.get(str(b), 0.0)
-                    rows[a]["wins" if pa > pb else "losses" if pa < pb else "ties"] += 1
-        ranked = sorted(rows.values(), key=lambda r: (-(r["wins"] + 0.5 * r["ties"]), -r["pf"]))
-        out.append(ranked)
+                rows[a]["games"] += 1
+                rows[a]["wins" if pa > pb else "losses" if pa < pb else "ties"] += 1
+        out.append(sorted(rows.values(), key=lambda r: (-_pct(r), -(r["pf"] / r["games"] if r["games"] else 0))))
     return out
 
 
@@ -198,16 +282,18 @@ def on_week_final(conn, lg, week, points):
         return
     if t["status"] == "groups":
         gw = [w["week"] for w in weeks(lg, t) if w["stage"] == "groups"]
-        if week in gw:
-            t["group_scores"][str(week)] = {str(rid): pts for rid, pts in points.items()}
+        for g in t["group_games"]:
+            if g["week"] == week:
+                g["points"] = [points.get(g["teams"][0], 0.0), points.get(g["teams"][1], 0.0)]
         if week == gw[-1]:
+            rank = lambda r: (-_pct(r), -(r["pf"] / r["games"] if r["games"] else 0))
             tables = group_table(t)
-            winners = sorted([g[0] for g in tables], key=lambda r: (-(r["wins"] + 0.5 * r["ties"]), -r["pf"]))
-            rest = sorted([r for g in tables for r in g[1:]], key=lambda r: (-(r["wins"] + 0.5 * r["ties"]), -r["pf"]))
+            winners = sorted([g[0] for g in tables], key=rank)
+            rest = sorted([r for g in tables for r in g[1:]], key=rank)
             k = _ko_size(lg, t)
             seeds = [r["roster_id"] for r in (winners + rest)][:k] if len(winners) < k else [r["roster_id"] for r in winners[:k]]
             t["status"] = "knockout"
-            _start_knockout(lg, t, seeds)
+            _start_knockout(conn, lg, t, seeds)
         return
     br = t["bracket"]
     rnd = next((r for r in br["rounds"] if r["week"] == week), None)
@@ -225,7 +311,7 @@ def on_week_final(conn, lg, week, points):
     if len(won) == 1:
         _crown(conn, lg, t, next(iter(won)))
     else:
-        _schedule_round(lg, t)
+        _schedule_round(conn, lg, t)
 
 
 def _crown(conn, lg, t, rid):
@@ -252,8 +338,7 @@ def view(conn, lg, user):
     out = {"tournament": None, "commissioner": H.is_commish(lg, user), "names": names, "me": me and me["roster_id"],
            "teams": _n(lg), "reg_weeks": H.reg_weeks(lg), "defaults": DEFAULT,
            "earliest": earliest_start(conn, lg), "prize_default": prize_label(lg, DEFAULT),
-           "length": {f: len(weeks(lg, dict(DEFAULT, format=f, start_week=1, group_weeks=g)))
-                      for f, g in (("knockout", 1), ("groups", 0))},
+           "length": {f: len(weeks(lg, dict(DEFAULT, format=f, start_week=1))) for f in ("knockout", "groups")},
            "bonus_picks": [dict(b, team_name=names.get(int(b["roster_id"]))) for b in lg["huddle"].get("bonus_picks") or []]}
     if not t:
         return out
@@ -264,10 +349,12 @@ def view(conn, lg, user):
         tw = [w["week"] for w in plan]
         if cur in tw and cur > (lg["huddle"].get("finalized_week") or 0):
             live_pts = {m["roster_id"]: m["points"] for m in H.matchups(conn, lg, cur)}
-    tables = group_table(t) if t.get("groups") else []
-    if live_pts and t["status"] == "groups":
-        t2 = dict(t, group_scores=dict(t.get("group_scores") or {}, **{str(cur): {str(k): v for k, v in live_pts.items()}}))
-        tables = group_table(t2)
+    tables = group_table(t, live_pts, cur) if t.get("groups") else []
+    ggames = []
+    for g in t.get("group_games") or []:
+        live_now = g["points"] is None and bool(live_pts) and g["week"] == cur
+        ggames.append(dict(g, points=g["points"] or ([live_pts.get(g["teams"][0]), live_pts.get(g["teams"][1])] if live_now else None),
+                           live=live_now))
     rounds = []
     for r in (t.get("bracket") or {}).get("rounds", []):
         games = []
@@ -275,7 +362,8 @@ def view(conn, lg, user):
             pts = g["points"] or ([live_pts.get(g["teams"][0]), live_pts.get(g["teams"][1])] if r["week"] == cur and live_pts else None)
             games.append(dict(g, points=pts, live=g["points"] is None and bool(live_pts) and r["week"] == cur))
         rounds.append(dict(r, games=games))
-    out["tournament"] = dict(t, weeks=plan, groups_table=tables, rounds=rounds, prize=prize_label(lg, t),
+    out["tournament"] = dict({k: v for k, v in t.items() if k != "original_schedule"}, weeks=plan, groups_table=tables, rounds=rounds,
+                             group_games=ggames, prize=prize_label(lg, t),
                              prize_season=int(lg["season"]) + 1, current_week=cur, live=bool(live_pts),
                              champion_name=t.get("champion_name"))
     return out
