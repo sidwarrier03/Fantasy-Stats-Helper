@@ -13,8 +13,8 @@ export async function render(root) {
       </form>
     </section>
     <div id="out">${username ? L.loading("Loading your leagues") : ""}</div>
-    <section class="card"><div class="card-head"><h2>Huddle-hosted leagues</h2><a class="sub" href="#hl">Open Huddle Leagues →</a></div>
-      <p class="small muted" style="margin:0">Run your own league in Huddle instead of Sleeper: draft, lineups, trades, waivers and live scoring, with every Huddle stat built in.</p></section>`;
+    ${L.leaguesOn() ? `<section class="card"><div class="card-head"><h2>Huddle-hosted leagues</h2><a class="sub" href="#hl">Open Huddle Leagues →</a></div>
+      <p class="small muted" style="margin:0">Run your own league in Huddle instead of Sleeper: draft, lineups, trades, waivers and live scoring, with every Huddle stat built in.</p></section>` : ""}`;
 
   const form = root.querySelector("#form");
   form.onsubmit = async (e) => {

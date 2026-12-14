@@ -45,7 +45,7 @@ if sys.version_info < (3, 9):
 os.chdir(ROOT)
 sys.path.insert(0, ROOT)
 try:
-    from core import db
+    from core import db, edition
     from core.server import App, serve
     from core.live import LiveTicker
     from core.updater import Scheduler, Updater
@@ -84,14 +84,17 @@ def ensure_windows_shortcut():
         target, arguments = pyw, f'"{os.path.join(ROOT, "huddle.py")}" --background'
     else:
         target, arguments = bat, ""
+    if edition.EXPLICIT and not edition.LEAGUES:  # the Leagues build run as Huddle Stats
+        arguments += " --edition stats"
+    icon_name = "Huddle" if edition.LEAGUES else "Huddle Stats"
     env = dict(os.environ, HUDDLE_TARGET=target, HUDDLE_ARGS=arguments, HUDDLE_DIR=ROOT,
-               HUDDLE_ICON=os.path.join(ROOT, "web", "huddle.ico"))
+               HUDDLE_ICON=os.path.join(ROOT, "web", "huddle.ico"), HUDDLE_NAME=icon_name)
     script = (
-        "$l = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Huddle.lnk';"
+        "$l = Join-Path ([Environment]::GetFolderPath('Desktop')) ($env:HUDDLE_NAME + '.lnk');"
         "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($l);"
         "$s.TargetPath = $env:HUDDLE_TARGET; $s.Arguments = $env:HUDDLE_ARGS;"
         "$s.WorkingDirectory = $env:HUDDLE_DIR; $s.IconLocation = $env:HUDDLE_ICON;"
-        "$s.Description = 'Open Huddle fantasy football'; $s.Save()"
+        "$s.Description = 'Open ' + $env:HUDDLE_NAME; $s.Save()"
     )
     try:
         subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
@@ -115,7 +118,9 @@ def _lan_ip():
 def main():
     ap = argparse.ArgumentParser(description="Huddle fantasy football database")
     ap.add_argument("command", nargs="?", default="serve", choices=["serve", "update"])
-    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--port", type=int, default=None, help="default 8765 (Huddle Leagues) or 8766 (Huddle Stats)")
+    ap.add_argument("--edition", choices=["stats", "leagues"], default=None,
+                    help="run as Huddle Stats (no hosted leagues) or Huddle Leagues; default: whichever build this is")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--every", type=float, default=2.0, help="hours between automatic updates (default 2)")
     ap.add_argument("--history", type=int, default=2, help="past seasons of stats to keep (default 2)")
@@ -126,6 +131,10 @@ def main():
     ap.add_argument("--background", action="store_true", help="run without a console; log to data/huddle.log")
     ap.add_argument("--shortcut", action="store_true", help="on Windows, add a desktop icon the first time")
     args = ap.parse_args()
+    if args.edition:
+        edition.use(args.edition)
+    args.port = args.port or edition.default_port()
+    app_name = edition.name()
 
     updater = Updater(args.db, history=args.history)
     if args.command == "update":
@@ -140,7 +149,7 @@ def main():
 
     # Opening Huddle twice just brings up the browser on the copy that's already running.
     if already_running(args.port):
-        print(f"Huddle is already running at {url}")
+        print(f"{app_name} is already running at {url}")
         if not args.no_browser:
             webbrowser.open(url)
         return
@@ -156,7 +165,7 @@ def main():
     except OSError as e:
         # The port is taken. Usually that's Huddle itself, still busy (e.g. importing new stats): wait for it.
         if already_running(args.port, timeout=30):
-            print(f"Huddle is already running at {url}")
+            print(f"{app_name} is already running at {url}")
             if not args.no_browser:
                 webbrowser.open(url)
             return
@@ -172,7 +181,7 @@ def main():
     if args.live_every > 0:  # box scores every minute while games are on
         app.ticker = LiveTicker(updater, args.live_every)
         app.ticker.start()
-    print(f"Huddle is running at {url}  (auto-updates every {args.every:g}h)")
+    print(f"{app_name} is running at {url}  (auto-updates every {args.every:g}h)")
     if args.host == "0.0.0.0":
         print(f"League mates on your network can open http://{_lan_ip()}:{args.port}")
     if not args.no_browser:

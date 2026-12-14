@@ -279,15 +279,19 @@ export const matchupPill = (rank, total = 32) => {
 };
 
 // ---------------------------------------------------------------- accounts and Huddle-hosted leagues
-export const auth = { me: null, accounts: false, leagues: [] };
+export const auth = { me: null, accounts: false, leagues: [], edition: "leagues" };
 export async function loadMe() {
   try {
     const d = await api("me");
-    Object.assign(auth, { me: d.user, accounts: d.accounts, leagues: d.leagues || [] });
+    Object.assign(auth, { me: d.user, accounts: d.accounts, leagues: d.leagues || [], edition: d.edition || "leagues" });
   } catch { Object.assign(auth, { me: null, leagues: [] }); }
   window.dispatchEvent(new Event("huddle:auth"));
   return auth;
 }
+/** False in the Huddle Stats build, which has no accounts or hosted leagues. */
+export const leaguesOn = () => auth.edition !== "stats";
+export const appName = () => (leaguesOn() ? "Huddle" : "Huddle Stats");
+
 /** Sleeper leagues plus the Huddle-hosted leagues you have a team in (live, in-season ones for the weekly tools). */
 export function allLeagues({ liveOnly = true } = {}) {
   const hosted = auth.leagues.filter((l) => l.roster_id && (!liveOnly || (l.mode === "live" && l.status === "in_season")))

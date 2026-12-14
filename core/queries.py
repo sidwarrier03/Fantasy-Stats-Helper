@@ -996,7 +996,7 @@ def dashboard(conn, scoring, fmt, qb):
     vals = values_map(conn, vf)
     # Last completed week's top scorers (fall back to last week of the previous season).
     season, week = wi["season"], wi["last_done"]
-    from . import hosted, live
+    from . import live
     playing = live.games_live(conn)
     if playing and conn.execute("SELECT 1 FROM stats WHERE season=? AND week=? LIMIT 1", playing).fetchone():
         season, week = playing  # games are on: show this week's scorers so far
@@ -1028,7 +1028,7 @@ def dashboard(conn, scoring, fmt, qb):
     games = [dict(g) for g in conn.execute(
         "SELECT week, home, away, date, status FROM schedule WHERE season=? AND week=? ORDER BY date",
         (wi["season"], gw))]
-    kicks, now = hosted.kickoffs(conn, wi["season"], gw), time.time()
+    kicks, now = live.kickoffs(conn, wi["season"], gw), time.time()
     for g in games:
         k = kicks.get(g["home"])
         g["kickoff"] = k

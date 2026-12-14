@@ -9,7 +9,7 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import accounts, db, hosted_api, queries as q
+from . import db, edition, queries as q
 
 COOKIE = "huddle_session"
 
@@ -46,6 +46,15 @@ class App:
         fmt = g("fmt", "dynasty")
         qb = g("qb", "1")
 
+        if not edition.LEAGUES:  # Huddle Stats: no accounts or hosted leagues
+            if path == "/api/me":
+                return {"user": None, "accounts": False, "leagues": [], "edition": "stats"}
+            if path.startswith(("/api/auth/", "/api/hl/", "/api/v1/")):
+                raise FileNotFoundError(path)
+            accounts = None
+        else:
+            from . import accounts, hosted_api
+
         # Accounts (needed for Huddle-hosted leagues).
         if path == "/api/auth/signup" and method == "POST":
             if not local and not accounts.any_users(conn):
@@ -59,12 +68,13 @@ class App:
             accounts.logout(conn, token)
             return {"ok": True}, {"Set-Cookie": f"{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"}
         if path == "/api/me" or path.startswith("/api/hl/") or path.startswith("/api/v1/"):
-            return hosted_api.route(conn, method, path, g, body, user)
+            res = hosted_api.route(conn, method, path, g, body, user)
+            return dict(res, edition="leagues") if path == "/api/me" else res
 
         # Once anyone has an account, only the admin (the first account) can update, quit or query the database.
         # Before any accounts exist, only this computer can (Huddle may be shared on the network for a league).
         if path in ("/api/update", "/api/quit", "/api/sql"):
-            if accounts.any_users(conn):
+            if accounts and accounts.any_users(conn):
                 if not (user and user["is_admin"]):
                     raise PermissionError("Only Huddle's admin account (the first one created) can do that. Sign in as the admin.")
             elif not local:
@@ -72,7 +82,7 @@ class App:
 
         if path == "/api/status":
             ticker = getattr(self, "ticker", None)
-            return q.status(conn, self.updater.status, ticker.status if ticker else None)
+            return dict(q.status(conn, self.updater.status, ticker.status if ticker else None), edition=edition.key(), app_name=edition.name())
         if path == "/api/update" and method == "POST":
             self.scheduler.trigger(force=(body or {}).get("force", False))
             return {"ok": True}
@@ -176,7 +186,10 @@ def make_handler(app):
                     if k == COOKIE:
                         token = v
                 try:
-                    user = accounts.user_for_token(app.conn(), token) if token else None
+                    user = None
+                    if token and edition.LEAGUES:
+                        from . import accounts
+                        user = accounts.user_for_token(app.conn(), token)
                     local = _is_loopback(self.client_address[0])
                     res = app.route(method, url.path, urllib.parse.parse_qs(url.query), body, user, token, local)
                     if isinstance(res, tuple):
@@ -185,10 +198,8 @@ def make_handler(app):
                         self._send(200, res)
                 except FileNotFoundError:
                     self._send(404, {"error": "Unknown endpoint"})
-                except hosted_api.AuthError as e:
-                    self._send(401, {"error": str(e)})
-                except PermissionError as e:
-                    self._send(403, {"error": str(e)})
+                except PermissionError as e:  # AuthError (sign in first) is a PermissionError too
+                    self._send(401 if type(e).__name__ == "AuthError" else 403, {"error": str(e)})
                 except LookupError as e:
                     self._send(404, {"error": str(e)})
                 except ValueError as e:

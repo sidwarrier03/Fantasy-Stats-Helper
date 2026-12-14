@@ -17,6 +17,7 @@ import threading
 import time
 
 from . import accounts
+from .live import kickoffs, _et_offset_hours  # noqa: F401  (kickoff times are shared with the stats side)
 
 LOCK = threading.RLock()  # serializes every change to hosted leagues (the server is multi-threaded)
 
@@ -233,38 +234,6 @@ def current_week(conn, lg):
         return last_week(lg)
     w = wi["upcoming"] or wi["week"] or lg["settings"]["start_week"]
     return max(lg["settings"]["start_week"], min(w, last_week(lg)))
-
-
-def _et_offset_hours(d):
-    """US Eastern offset from UTC on a date (DST: 2nd Sunday of March to 1st Sunday of November)."""
-    mar = dt.date(d.year, 3, 1)
-    dst_start = mar + dt.timedelta(days=(6 - mar.weekday()) % 7 + 7)
-    nov = dt.date(d.year, 11, 1)
-    dst_end = nov + dt.timedelta(days=(6 - nov.weekday()) % 7)
-    return -4 if dst_start <= d < dst_end else -5
-
-
-def kickoffs(conn, season, week):
-    """team -> kickoff time (unix seconds) for that week. nflverse kickoff times are US Eastern."""
-    out = {}
-    for g in conn.execute("SELECT home, away, gameday, gametime FROM game_info WHERE season=? AND week=?", (season, week)):
-        try:
-            day = dt.date.fromisoformat(g["gameday"])
-            hh, mm = (g["gametime"] or "13:00").split(":")[:2]
-            local = dt.datetime(day.year, day.month, day.day, int(hh), int(mm))
-            ts = (local - dt.timedelta(hours=_et_offset_hours(day))).replace(tzinfo=dt.timezone.utc).timestamp()
-        except (TypeError, ValueError):
-            continue
-        out[g["home"]] = out[g["away"]] = ts
-    if not out:  # fall back to Sleeper's schedule dates at 1pm Eastern
-        for g in conn.execute("SELECT home, away, date FROM schedule WHERE season=? AND week=?", (season, week)):
-            try:
-                day = dt.date.fromisoformat(g["date"])
-                ts = dt.datetime(day.year, day.month, day.day, 13 - _et_offset_hours(day), tzinfo=dt.timezone.utc).timestamp()
-                out[g["home"]] = out[g["away"]] = ts
-            except (TypeError, ValueError):
-                pass
-    return out
 
 
 def player_locked(conn, lg, pid, week, team=None, kicks=None):

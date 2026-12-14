@@ -5,6 +5,7 @@ all fantasy scoring needs and Sleeper serves it in one small request. The heavie
 (play-by-play EPA, Pro-Football-Reference, Next Gen Stats) waits until games are over: nflverse
 publishes those files after games, and Huddle checks hourly whether a new version is out.
 """
+import datetime as dt
 import threading
 import time
 import traceback
@@ -17,6 +18,38 @@ IDLE_CHECK = 300         # seconds between checks for a game starting
 GAME_LENGTH = 4.5 * HOUR  # a game counts as "on" from kickoff until 4.5 hours later (overtime, late stat fixes)
 
 
+def _et_offset_hours(d):
+    """US Eastern offset from UTC on a date (DST: 2nd Sunday of March to 1st Sunday of November)."""
+    mar = dt.date(d.year, 3, 1)
+    dst_start = mar + dt.timedelta(days=(6 - mar.weekday()) % 7 + 7)
+    nov = dt.date(d.year, 11, 1)
+    dst_end = nov + dt.timedelta(days=(6 - nov.weekday()) % 7)
+    return -4 if dst_start <= d < dst_end else -5
+
+
+def kickoffs(conn, season, week):
+    """team -> kickoff time (unix seconds) for that week. nflverse kickoff times are US Eastern."""
+    out = {}
+    for g in conn.execute("SELECT home, away, gameday, gametime FROM game_info WHERE season=? AND week=?", (season, week)):
+        try:
+            day = dt.date.fromisoformat(g["gameday"])
+            hh, mm = (g["gametime"] or "13:00").split(":")[:2]
+            local = dt.datetime(day.year, day.month, day.day, int(hh), int(mm))
+            ts = (local - dt.timedelta(hours=_et_offset_hours(day))).replace(tzinfo=dt.timezone.utc).timestamp()
+        except (TypeError, ValueError):
+            continue
+        out[g["home"]] = out[g["away"]] = ts
+    if not out:  # fall back to Sleeper's schedule dates at 1pm Eastern
+        for g in conn.execute("SELECT home, away, date FROM schedule WHERE season=? AND week=?", (season, week)):
+            try:
+                day = dt.date.fromisoformat(g["date"])
+                ts = dt.datetime(day.year, day.month, day.day, 13 - _et_offset_hours(day), tzinfo=dt.timezone.utc).timestamp()
+                out[g["home"]] = out[g["away"]] = ts
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
 def _season_week(conn):
     st = db.meta_get(conn, "nfl_state", {}) or {}
     try:
@@ -27,24 +60,22 @@ def _season_week(conn):
 
 def games_live(conn):
     """(season, week) while any game of the current NFL week is in progress, else None."""
-    from . import hosted
     season, week = _season_week(conn)
     if not season:
         return None
     now = time.time()
-    if any(k <= now <= k + GAME_LENGTH for k in hosted.kickoffs(conn, season, week).values()):
+    if any(k <= now <= k + GAME_LENGTH for k in kickoffs(conn, season, week).values()):
         return season, week
     return None
 
 
 def next_kickoff(conn):
     """Unix time of the next kickoff this week (None if there isn't one)."""
-    from . import hosted
     season, week = _season_week(conn)
     if not season:
         return None
     now = time.time()
-    upcoming = [k for k in hosted.kickoffs(conn, season, week).values() if k > now]
+    upcoming = [k for k in kickoffs(conn, season, week).values() if k > now]
     return min(upcoming) if upcoming else None
 
 

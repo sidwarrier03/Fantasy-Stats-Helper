@@ -1,0 +1,51 @@
+# Builds the two downloads (Huddle-Stats.zip and Huddle-Leagues.zip) on every push to main and
+# attaches them to the "Latest builds" release, so people can download a ready-to-run copy.
+name: Build downloads
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-downloads
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check both builds start
+        run: |
+          python tools/build.py --out dist
+          for kind in Stats Leagues; do
+            mkdir -p "check/$kind" && (cd "check/$kind" && unzip -q "../../dist/Huddle-$kind.zip")
+            (cd "check/$kind" && python -I -c "import sys; sys.path.insert(0, '.'); from core import server, queries, updater, edition; print('$kind ok, leagues =', edition.LEAGUES)")
+          done
+
+      - name: Publish to the "Latest builds" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag -f latest "$GITHUB_SHA"
+          git push -f origin refs/tags/latest
+          notes=$(printf '%s\n\n%s\n%s\n\n%s' \
+            "Built from ${GITHUB_SHA::7} on $(date -u +%Y-%m-%d)." \
+            "- **Huddle-Stats.zip**: the stats database and fantasy tools." \
+            "- **Huddle-Leagues.zip**: everything in Huddle Stats, plus hosting your own league." \
+            "Download one, right-click it and choose Extract All, then double-click Start Huddle.bat (Windows) or start-mac-linux.sh (Mac/Linux).")
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --title "Latest builds" --notes "$notes"
+          else
+            gh release create latest --title "Latest builds" --notes "$notes" --latest
+          fi
+          gh release upload latest dist/Huddle-Stats.zip dist/Huddle-Leagues.zip --clobber

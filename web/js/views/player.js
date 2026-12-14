@@ -219,6 +219,7 @@ function advancedCard(p, cur) {
 // "In your Huddle leagues": this player's status in each hosted league you play in, with the next step.
 export async function hostedStatus(root, p) {
   const el = root.querySelector("#hl-status");
+  if (!L.leaguesOn()) return;  // Huddle Stats has no hosted leagues
   if (!el || !L.auth.me) return;
   let d;
   try { d = await L.api("hl/player", { player: p.player_id }); } catch { return; }

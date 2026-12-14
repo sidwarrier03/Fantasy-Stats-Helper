@@ -69,11 +69,13 @@ def connect(path=DEFAULT_DB, readonly=False):
         conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
-        from . import accounts, advanced, hosted, weather  # imported here to avoid a circular import
+        from . import advanced, edition, weather  # imported here to avoid a circular import
         advanced.ensure_schema(conn)
         weather.ensure_schema(conn)
-        accounts.ensure_schema(conn)
-        hosted.ensure_schema(conn)
+        if edition.LEAGUES:  # accounts and hosted leagues (Huddle Leagues build only)
+            from . import accounts, hosted
+            accounts.ensure_schema(conn)
+            hosted.ensure_schema(conn)
     conn.row_factory = sqlite3.Row
     return conn
 

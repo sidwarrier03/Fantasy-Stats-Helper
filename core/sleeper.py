@@ -3,7 +3,7 @@ import json
 import time
 import urllib.parse
 
-from . import hosted
+from . import edition
 from .net import get_json
 
 BASE = "https://api.sleeper.app/v1"
@@ -34,35 +34,48 @@ def leagues(conn, user_id, season):
 
 
 # Huddle-hosted leagues (ids starting "hl") are served from the local database in the same shapes.
+def _hosted(league_id):
+    """The hosted-league engine when this is one of its leagues (Huddle Leagues build only), else None."""
+    if not edition.LEAGUES or not str(league_id).startswith("hl"):
+        return None
+    from . import hosted
+    return hosted if hosted.is_hosted(league_id) else None
+
+
 def league(conn, league_id):
-    if hosted.is_hosted(league_id):
+    hosted = _hosted(league_id)
+    if hosted:
         return hosted.get_league(conn, league_id)
     return cached(conn, f"/league/{league_id}", 3600)
 
 
 def rosters(conn, league_id):
-    if hosted.is_hosted(league_id):
+    hosted = _hosted(league_id)
+    if hosted:
         lg = hosted.get_league(conn, league_id)
         return hosted.rosters_view(conn, lg) if lg else []
     return cached(conn, f"/league/{league_id}/rosters", 600) or []
 
 
 def users(conn, league_id):
-    if hosted.is_hosted(league_id):
+    hosted = _hosted(league_id)
+    if hosted:
         lg = hosted.get_league(conn, league_id)
         return hosted.users_view(conn, lg) if lg else []
     return cached(conn, f"/league/{league_id}/users", 3600) or []
 
 
 def matchups(conn, league_id, week):
-    if hosted.is_hosted(league_id):
+    hosted = _hosted(league_id)
+    if hosted:
         lg = hosted.get_league(conn, league_id)
         return hosted.matchups(conn, lg, int(week)) if lg else []
     return cached(conn, f"/league/{league_id}/matchups/{week}", 300) or []
 
 
 def traded_picks(conn, league_id):
-    if hosted.is_hosted(league_id):
+    hosted = _hosted(league_id)
+    if hosted:
         lg = hosted.get_league(conn, league_id)
         return (lg or {}).get("huddle", {}).get("traded_picks") or []
     return cached(conn, f"/league/{league_id}/traded_picks", 3600) or []

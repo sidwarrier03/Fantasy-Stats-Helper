@@ -1,24 +1,38 @@
-# Huddle
+# Huddle <!-- stats: # Huddle Stats -->
 
 A fantasy football stats database you run on your own computer. It downloads player stats, projections, injuries and trade values, keeps them up to date by itself, and gives you a browser app with tools for both **dynasty** and **redraft** leagues.
 
+<!-- leagues-only -->
 It can also **host your own fantasy league** for you and your friends (draft, lineups, waivers, trades, weekly matchups and playoffs), scored from the same real NFL stats.
+<!-- /leagues-only -->
 
 No API keys, no installs. You only need Python 3.9 or newer.
+
+## Two versions
+
+| | **Huddle Stats** | **Huddle Leagues** |
+|---|---|---|
+| Stats Database, rankings, player pages, team tiers, strength of schedule | ✓ | ✓ |
+| Trade Calculator, Start / Sit, Waiver Wire, My Leagues (Sleeper), Portfolio | ✓ | ✓ |
+| Live scoring during games | ✓ | ✓ |
+| Host your own league: accounts, draft, lineups, trades, waivers, matchups, playoffs, in-season tournament, import from Sleeper | | ✓ |
+| Desktop icon / address | **Huddle Stats**, <http://localhost:8766> | **Huddle**, <http://localhost:8765> |
+
+Huddle Stats is the same app without the league hosting: no accounts, nothing to sign in to. Pick whichever you need. They install into separate folders with separate data, so you can have both and run them at the same time. <!-- stats: This is **Huddle Stats**: the same app as Huddle Leagues without the league hosting, so there are no accounts and nothing to sign in to. If you later want to host a league, download Huddle Leagues into its own folder; both can run at the same time. -->
 
 ## Start it
 
 ### Windows: one click
 
-1. On GitHub, click **Code > Download ZIP**. Right-click the ZIP and choose **Extract All**. Keep the folder somewhere permanent, like Documents, because the desktop icon points to it.
+1. On GitHub, open **Releases** (on the right of the repository page), then **Latest builds**, and download **Huddle-Stats.zip** or **Huddle-Leagues.zip**. Right-click the ZIP and choose **Extract All**. Keep the folder somewhere permanent, like Documents, because the desktop icon points to it. (**Code > Download ZIP** also works: that's the full source, which runs as Huddle Leagues.) <!-- stats: 1. Right-click **Huddle-Stats.zip** and choose **Extract All**. Keep the folder somewhere permanent, like Documents, because the desktop icon points to it. -->
 2. Double-click **Start Huddle.bat**. If Windows says "Windows protected your PC", click **More info > Run anyway**. You only have to do this once.
    - If Python isn't installed, the launcher installs it for you. This takes a minute or two and doesn't need admin rights.
-   - Huddle opens in your browser, and a **Huddle** icon appears on your desktop.
-3. From then on, just double-click the **Huddle** icon on your desktop.
+   - Huddle opens in your browser, and a **Huddle** icon appears on your desktop. <!-- stats:    - Huddle Stats opens in your browser, and a **Huddle Stats** icon appears on your desktop. -->
+3. From then on, just double-click the **Huddle** icon on your desktop. <!-- stats: 3. From then on, just double-click the **Huddle Stats** icon on your desktop. -->
 
 Huddle runs quietly in the background, with no window, and keeps itself updated. Clicking the icon while it's already running just opens it in your browser again. To stop it, click **Quit Huddle** at the bottom of the sidebar.
 
-**Updating from a ZIP download:** click **Quit Huddle** in the sidebar, download the new ZIP, and copy everything inside it into your Huddle folder, replacing the old files. Your data folder isn't touched. Windows may ask "Windows protected your PC" once more for the new launcher: click **More info > Run anyway**. The first start after an update takes a minute or two while Huddle imports any new stats.
+**Updating from a ZIP download:** click **Quit Huddle** in the sidebar, download the new ZIP (the same version you have), and copy everything inside it into your Huddle folder, replacing the old files. Your data folder isn't touched. Windows may ask "Windows protected your PC" once more for the new launcher: click **More info > Run anyway**. The first start after an update takes a minute or two while Huddle imports any new stats.
 
 **If Huddle won't open on Windows:** double-click **Troubleshoot Huddle.bat** in the Huddle folder. It runs Huddle in a visible window, so any error message stays on screen. Huddle also writes what it's doing to `data\huddle.log`.
 
@@ -30,7 +44,7 @@ Double-click `start-mac-linux.sh`, or run:
 python3 huddle.py
 ```
 
-Your browser opens at <http://localhost:8765>. Leave the terminal window open while you use Huddle. Stop it with **Quit Huddle** in the sidebar, or Ctrl+C in the terminal.
+Your browser opens at <http://localhost:8765>. Leave the terminal window open while you use Huddle. Stop it with **Quit Huddle** in the sidebar, or Ctrl+C in the terminal. <!-- stats: Your browser opens at <http://localhost:8766>. Leave the terminal window open while you use Huddle Stats. Stop it with **Quit Huddle** in the sidebar, or Ctrl+C in the terminal. -->
 
 The first start builds the database (about 30 seconds). After that it opens instantly, and while it's running it updates itself every 2 hours.
 
@@ -38,7 +52,7 @@ The first start builds the database (about 30 seconds). After that it opens inst
 
 | Data | Source | Refreshed |
 |---|---|---|
-| Live box scores for this week (the stats fantasy points come from: yards, TDs, catches, turnovers, kicks) | Sleeper | Every minute while a game is on. Open pages update in place: the dashboard, the Stats Database, and league matchups, standings and tournament scores |
+| Live box scores for this week (the stats fantasy points come from: yards, TDs, catches, turnovers, kicks) | Sleeper | Every minute while a game is on. Open pages update in place: the dashboard, the Stats Database, and league matchups, standings and tournament scores | <!-- stats: | Live box scores for this week (the stats fantasy points come from: yards, TDs, catches, turnovers, kicks) | Sleeper | Every minute while a game is on. Open pages, like the dashboard and the Stats Database, update in place | -->
 | Weekly box scores (2 past seasons + this one) | Sleeper | Hourly during a game week; a finished week is locked in 4 days after its last game, once stat corrections are done |
 | Projections for every remaining week | Sleeper | This week and next: hourly. Later weeks: daily |
 | Players, teams, injuries, depth charts | Sleeper | Every 12 hours |
@@ -93,6 +107,7 @@ To keep the database fresh even when the app is closed, schedule the headless up
 - **Portfolio**: your exposure to every player across all your leagues.
 - **SQL Console**: query the raw database directly, with example queries and CSV export.
 
+<!-- leagues-only -->
 ## Huddle Leagues: host your own league
 
 Huddle can run a whole fantasy league, modeled on how Sleeper works, with the stats tools built in.
@@ -132,6 +147,7 @@ Your league lives on the computer running Huddle, so league mates need to reach 
 - **Over the internet:** use a free private network or tunnel such as Tailscale or Cloudflare Tunnel, which gives league mates a link to your computer without opening ports on your router.
 
 Each person then creates their own account and enters the invite code.
+<!-- /leagues-only -->
 
 **Scoring:** the menu in the top bar switches every number on the site between PPR, Half PPR and Standard. Once you connect Sleeper, your leagues appear there too, and Huddle re-scores every box score with that league's exact settings (TE premium, 6-point passing TDs, bonuses, and so on).
 
@@ -139,7 +155,7 @@ Each person then creates their own account and enters the invite code.
 
 ```text
 python3 huddle.py --port 9000        use a different port
-python3 huddle.py --host 0.0.0.0     let other devices on your network connect (for hosted leagues)
+python3 huddle.py --host 0.0.0.0     let other devices on your network connect (phones, league mates)
 python3 huddle.py --every 1          auto-update every hour
 python3 huddle.py --live-every 30    refresh live box scores every 30 seconds during games (0 turns it off)
 python3 huddle.py --history 4        keep 4 past seasons of stats
@@ -148,12 +164,15 @@ python3 huddle.py --background       run without a console window (logs to data/
 python3 huddle.py update --full      re-download everything once and exit
 ```
 
+To try Huddle Stats from this folder, add `--edition stats` (no hosted leagues or accounts; it uses port 8766). <!-- stats: -->
+
 ## Where things live
 
 - `data/huddle.db`: the SQLite database. Open it with any SQLite tool, or use the SQL Console. Delete it to start fresh.
 - `data/huddle.log`: what Huddle did while running in the background, useful if something goes wrong.
 - `Start Huddle.bat` and `start-mac-linux.sh`: the launchers.
-- `core/`: the Python backend (`updater.py` syncs data, `queries.py` powers each page, `server.py` serves the app, `hosted.py` runs Huddle Leagues, `accounts.py` handles sign-in).
+- `core/`: the Python backend (`updater.py` syncs data, `queries.py` powers each page, `server.py` serves the app, `hosted.py` runs Huddle Leagues, `accounts.py` handles sign-in). <!-- stats: - `core/`: the Python backend (`updater.py` syncs data, `queries.py` powers each page, `server.py` serves the app). -->
+- `tools/build.py`: makes the two downloads, `dist/Huddle-Stats.zip` and `dist/Huddle-Leagues.zip`. <!-- stats: -->
 - `web/`: the browser app (plain HTML, CSS and JavaScript, no build step).
 
 ## Data sources
@@ -163,4 +182,4 @@ python3 huddle.py update --full      re-download everything once and exit
 - **Open-Meteo**: free hourly weather forecasts at each outdoor stadium for kickoff.
 - **nflverse** (open NFL data, CC BY 4.0): play-by-play with the nflfastR expected-points model, Pro-Football-Reference advanced stats and NFL Next Gen Stats. RBSDM.com and NFL Savant are built on this same play-by-play, so EPA and success rates line up with those sites. Pro-Football-Reference blocks automated downloads, so Huddle uses nflverse's weekly copy of PFR's advanced stats instead of PFR directly. SumerSports' terms don't allow automated access, so Huddle computes its own team tiers from the same play-by-play instead.
 
-Huddle only reads public data and never posts anything to your Sleeper leagues. Huddle Leagues, accounts and passwords (stored salted and hashed) stay in `data/huddle.db` on your computer.
+Huddle only reads public data and never posts anything to your Sleeper leagues. Huddle Leagues, accounts and passwords (stored salted and hashed) stay in `data/huddle.db` on your computer. <!-- stats: Huddle only reads public data and never posts anything to your Sleeper leagues. Everything it stores stays in `data/huddle.db` on your computer. -->

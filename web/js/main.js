@@ -33,8 +33,14 @@ let lastLive = null;
 let renderSeq = 0;
 
 function renderNav(active) {
-  document.getElementById("nav").innerHTML = GROUPS.map(([g, keys]) => `<div class="nav-group"><div class="eyebrow">${g}</div>${
+  const groups = GROUPS.map(([g, keys]) => [g, keys.filter((k) => k !== "hl" || L.leaguesOn())]).filter(([, keys]) => keys.length);
+  document.getElementById("nav").innerHTML = groups.map(([g, keys]) => `<div class="nav-group"><div class="eyebrow">${g}</div>${
     keys.map((k) => `<a href="#${k}" class="${k === active ? "active" : ""}">${ROUTES[k].icon}${ROUTES[k].label}</a>`).join("")}</div>`).join("");
+}
+
+function renderBrand() {
+  const name = document.querySelector(".brand-name");
+  if (name) name.textContent = L.appName();
 }
 
 function renderSettings() {
@@ -50,7 +56,7 @@ function renderSettings() {
       ${leagueOpts ? `<optgroup label="My league scoring">${leagueOpts}</optgroup>` : ""}
     </select>
     <button class="btn ghost" id="theme-btn" title="Switch light / dark" aria-label="Switch theme">${I('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>')}</button>
-    ${L.auth.me ? `<a class="btn sm ghost" href="#hl" title="Signed in">${I('<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>')}${L.esc(L.auth.me.display_name)}</a><button class="btn sm ghost" id="signout-btn">Sign out</button>`
+    ${!L.leaguesOn() ? "" : L.auth.me ? `<a class="btn sm ghost" href="#hl" title="Signed in">${I('<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>')}${L.esc(L.auth.me.display_name)}</a><button class="btn sm ghost" id="signout-btn">Sign out</button>`
       : `<a class="btn sm" href="#hl">Sign in</a>`}`;
   L.onSeg(el, { fmt: (v) => L.setSetting({ fmt: v }), qb: (v) => L.setSetting({ qb: v }) });
   el.querySelector("#scoring-select").onchange = (e) => L.setSetting({ scoring: e.target.value });
@@ -70,10 +76,11 @@ function renderSettings() {
 async function route() {
   const seq = ++renderSeq;
   const [name, ...args] = decodeURIComponent(location.hash.slice(1) || "dashboard").split("/");
+  if (name === "hl" && !L.leaguesOn()) { location.replace("#dashboard"); return; }  // Huddle Stats has no hosted leagues
   const r = ROUTES[name] || ROUTES.dashboard;
   renderNav(r.nav || (ROUTES[name] ? name : "dashboard"));
   document.body.classList.remove("nav-open");
-  document.title = `${r.label || ROUTES[r.nav]?.label || "Huddle"} · Huddle`;
+  document.title = `${r.label || ROUTES[r.nav]?.label || L.appName()} · ${L.appName()}`;
   view.innerHTML = L.loading();
   L.onLive(null);
   try {
@@ -162,4 +169,4 @@ window.addEventListener("hashchange", route);
 window.addEventListener("huddle:leagues", renderSettings);
 window.addEventListener("huddle:auth", renderSettings);
 renderSettings();
-L.loadMe().finally(() => poll().then(route));
+L.loadMe().finally(() => { renderBrand(); poll().then(route); });
